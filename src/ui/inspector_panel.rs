@@ -2,6 +2,7 @@
 
 use crate::editor::EditorState;
 use crate::inspector::inspect_entity;
+use crate::scene_edit;
 
 /// Render the inspector panel for the currently selected entity.
 pub fn inspector_panel(
@@ -28,12 +29,16 @@ pub fn inspector_panel(
     // Add component dropdown
     ui.horizontal(|ui| {
         ui.menu_button("+ Component", |ui| {
-            for &comp_type in crate::scene_edit::COMPONENT_TYPES {
-                if ui.button(comp_type).clicked() {
-                    if let Err(e) = crate::scene_edit::add_component(world, entity, comp_type, history) {
+            for &comp_type in scene_edit::COMPONENT_TYPES {
+                let missing = !scene_edit::has_component(world, entity, comp_type);
+                if ui
+                    .add_enabled(missing, egui::Button::new(comp_type))
+                    .clicked()
+                {
+                    if let Err(e) = scene_edit::add_component(world, entity, comp_type, history) {
                         tracing::error!(error = %e, component = comp_type, "failed to add component");
                     }
-                    ui.close_menu();
+                    ui.close();
                 }
             }
         });
@@ -53,36 +58,50 @@ pub fn inspector_panel(
 
     egui::ScrollArea::vertical().show(ui, |ui| {
         for comp in &components {
-            ui.horizontal(|ui| {
-                egui::CollapsingHeader::new(comp.name)
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        ui.label(&comp.details);
-                    });
-            });
+            egui::CollapsingHeader::new(comp.name)
+                .default_open(true)
+                .show(ui, |ui| {
+                    ui.label(&comp.details);
+                    // An entity without a position cannot be expressed in a scene
+                    // file: it would be at the origin after loading.
+                    if comp.name != "Position"
+                        && scene_edit::COMPONENT_TYPES.contains(&comp.name)
+                        && ui.small_button("Remove").clicked()
+                    {
+                        scene_edit::remove_component(world, entity, comp.name, history);
+                    }
+                });
         }
     });
 }
 
 /// Render an expression-evaluable numeric field.
-/// Returns the evaluated value if the input changed.
+///
+/// Enter applies the expression. Returns whether that changed the value.
+// Not used yet: the inspector cannot edit values so far, see docs/development/roadmap.md.
 #[allow(dead_code)]
 pub fn expr_field(ui: &mut egui::Ui, label: &str, value: &mut f64, buf: &mut String) -> bool {
     ui.horizontal(|ui| {
         ui.label(label);
         let response = ui.text_edit_singleline(buf);
-        if response.lost_focus()
+        response.lost_focus()
             && ui.input(|i| i.key_pressed(egui::Key::Enter))
-            && let Ok(v) = muharrir::eval_f64(buf)
-        {
-            *value = v;
-            *buf = format!("{v:.4}");
-            tracing::debug!(label, value = v, "expression evaluated");
-            return true;
-        }
-        false
+            && apply_expression(label, value, buf)
     })
     .inner
+}
+
+/// Evaluate `buf` into `value`, and show the result in `buf` without rounding it,
+/// so that applying it again changes nothing.
+fn apply_expression(label: &str, value: &mut f64, buf: &mut String) -> bool {
+    let Ok(result) = muharrir::eval_f64(buf) else {
+        return false;
+    };
+    *buf = result.to_string();
+    let changed = *value != result;
+    *value = result;
+    tracing::debug!(label, value = result, "expression evaluated");
+    changed
 }
 
 #[cfg(test)]
@@ -123,8 +142,25 @@ mod tests {
     }
 
     #[test]
-    fn expr_evaluation_works() {
-        let result = muharrir::eval_f64("2 * pi").unwrap();
-        assert!((result - std::f64::consts::TAU).abs() < 1e-10);
+    fn applying_an_expression_twice_changes_nothing() {
+        for (expression, expected) in [
+            ("2 * pi", std::f64::consts::TAU),
+            ("1 / 3", 1.0 / 3.0),
+            ("0.00001", 0.00001),
+        ] {
+            let mut value = 0.0;
+            let mut buf = expression.to_string();
+            assert!(super::apply_expression("x", &mut value, &mut buf));
+            assert!((value - expected).abs() < 1e-12, "{value}");
+
+            let first = value;
+            assert!(!super::apply_expression("x", &mut value, &mut buf));
+            assert_eq!(value, first);
+        }
+
+        let mut value = 5.0;
+        let mut buf = String::from("2 *");
+        assert!(!super::apply_expression("x", &mut value, &mut buf));
+        assert_eq!((value, buf.as_str()), (5.0, "2 *"));
     }
 }

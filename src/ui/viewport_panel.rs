@@ -1,52 +1,80 @@
-//! Viewport panel — 3D scene rendering with orbit camera and grid.
+//! Viewport panel — scene view with orbit camera, grid, entity markers and gizmo.
 //!
-//! Renders the scene using soorat's GPU pipeline into an offscreen texture,
-//! then displays it in an egui panel. Handles mouse interaction for camera
-//! orbit, zoom, and entity selection.
+//! Projects the scene with the viewport camera and draws it with egui's painter.
+//! Handles mouse interaction for camera orbit, zoom, and entity selection.
 
 use crate::editor::EditorState;
 use crate::viewport::{GizmoMode, ViewportState};
+use crate::viewport_renderer as renderer;
+
+/// How close to an entity a click has to be, in world units.
+const PICK_RADIUS: f32 = 0.5;
+/// Size of the entity markers, in points.
+const MARKER_RADIUS: f32 = 4.0;
+const SELECTED_MARKER_RADIUS: f32 = 6.0;
+/// Grid cells drawn to each side of the origin.
+const GRID_CELLS: i32 = 10;
+
+/// Id of the widget that receives the viewport's mouse input.
+pub(super) fn viewport_id() -> egui::Id {
+    egui::Id::unique("scene_viewport")
+}
 
 /// Render viewport with camera controls, scene display, and entity picking.
 pub fn viewport_panel_with_picking(
     ui: &mut egui::Ui,
     viewport: &mut ViewportState,
-    picking: Option<(&kiran::World, &[kiran::Entity], &mut EditorState)>,
+    world: &kiran::World,
+    state: &mut EditorState,
 ) {
-    let available = ui.available_size();
-    let (rect, response) = ui.allocate_exact_size(available, egui::Sense::click_and_drag());
+    let rect = ui.available_rect_before_wrap();
+    let response = ui.interact(rect, viewport_id(), egui::Sense::click_and_drag());
+    if rect.width() < 1.0 || rect.height() < 1.0 {
+        return;
+    }
 
-    // Handle mouse interaction
+    // Drawing and picking both rely on the camera matching the panel's shape.
+    viewport.camera.aspect = rect.width() / rect.height();
     handle_mouse_input(ui, &response, viewport);
+    let view_proj = viewport.camera.view_projection();
+
+    // Children are not in the editor's list of root entities, so ask the world.
+    let entities: Vec<kiran::Entity> = world
+        .query::<kiran::scene::Position>()
+        .into_iter()
+        .map(|(entity, _)| entity)
+        .collect();
 
     // Handle entity picking on click
     if response.clicked()
-        && let Some((world, entities, state)) = picking
         && let Some(pointer_pos) = response.interact_pointer_pos()
     {
         let query = crate::picking::PickQuery {
             camera_pos: viewport.camera.position,
-            view_proj: viewport.camera.view_projection(),
+            view_proj,
             pixel_x: pointer_pos.x - rect.left(),
             pixel_y: pointer_pos.y - rect.top(),
             viewport_width: rect.width(),
             viewport_height: rect.height(),
-            pick_radius: 0.5,
+            pick_radius: PICK_RADIUS,
         };
-        if let Some(hit) = crate::picking::pick_entity(world, entities, &query) {
-            let modifiers = ui.input(|i| i.modifiers);
+        let modifiers = ui.input(|i| i.modifiers);
+        // Markers first: they are what the user sees and aims at, while the sphere
+        // of a closer entity may well cover the marker of another one.
+        let hit = marker_at(world, &entities, view_proj, rect, pointer_pos).or_else(|| {
+            crate::picking::pick_entity(world, &entities, &query).map(|hit| hit.entity)
+        });
+        if let Some(entity) = hit {
             if modifiers.shift {
-                state.select_add(hit.entity);
-            } else if modifiers.ctrl || modifiers.mac_cmd {
-                state.select_toggle(hit.entity);
+                state.select_add(entity);
+            } else if modifiers.command {
+                state.select_toggle(entity);
             } else {
-                state.select(hit.entity);
+                state.select(entity);
             }
-            tracing::info!(
-                entity = %hit.entity,
-                distance = hit.distance,
-                "entity picked in viewport"
-            );
+            tracing::info!(entity = %entity, "entity picked in viewport");
+        } else if !modifiers.shift && !modifiers.command {
+            state.deselect();
         }
     }
 
@@ -54,19 +82,41 @@ pub fn viewport_panel_with_picking(
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(30, 30, 35));
 
-    // Draw grid
     if viewport.show_grid {
-        draw_grid(&painter, rect, viewport);
+        let grid = renderer::build_grid_lines(viewport.grid_size, GRID_CELLS);
+        draw_lines(&painter, rect, view_proj, &grid, 1.0);
     }
-
-    // Draw scene entities placeholder
-    draw_scene_placeholder(&painter, rect, viewport);
+    draw_entities(&painter, rect, viewport, view_proj, world, &entities, state);
 
     // Draw gizmo indicator
     draw_gizmo_indicator(&painter, rect, viewport.gizmo_mode);
 
     // Draw viewport info overlay
     draw_info_overlay(&painter, rect, viewport);
+}
+
+/// The entity whose marker is closest to `pointer`, if there is one within reach.
+///
+/// Of markers in the same place, the one in front counts.
+fn marker_at(
+    world: &kiran::World,
+    entities: &[kiran::Entity],
+    view_proj: hisab::Mat4,
+    rect: egui::Rect,
+    pointer: egui::Pos2,
+) -> Option<kiran::Entity> {
+    entities
+        .iter()
+        .filter_map(|&entity| {
+            let position = world.get_component::<kiran::scene::Position>(entity)?.0;
+            let (x, y, depth) =
+                renderer::world_to_screen(position, view_proj, rect.width(), rect.height())?;
+            let marker = rect.min + egui::vec2(x, y);
+            let distance = marker.distance(pointer);
+            (distance <= SELECTED_MARKER_RADIUS).then_some((entity, distance, depth))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)))
+        .map(|(entity, ..)| entity)
 }
 
 /// Handle mouse drag for orbit, scroll for zoom.
@@ -77,67 +127,82 @@ fn handle_mouse_input(ui: &mut egui::Ui, response: &egui::Response, viewport: &m
         viewport.rotate(delta.x, delta.y);
     }
 
-    // Scroll: zoom
-    let scroll = ui.input(|i| i.raw_scroll_delta.y);
-    if scroll.abs() > 0.1 {
-        viewport.zoom(scroll * 0.1);
+    // Scroll or pinch: zoom, unless the pointer is over another panel
+    if response.hovered() {
+        let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta().y, i.zoom_delta()));
+        let mut delta = scroll * 0.1;
+        // Ctrl+scroll arrives as a pinch: a factor by which the scene grows.
+        if pinch > 0.0 {
+            delta += viewport.orbit.distance * (1.0 - 1.0 / pinch);
+        }
+        if delta != 0.0 {
+            viewport.zoom(delta);
+        }
     }
 
     // Right-click: context menu (future)
     // Middle-drag: pan (future V0.4)
 }
 
-/// Draw a ground-plane grid projected into the viewport.
-fn draw_grid(painter: &egui::Painter, rect: egui::Rect, viewport: &ViewportState) {
-    let center = rect.center();
-    let grid_color = egui::Color32::from_rgba_premultiplied(80, 80, 80, 60);
-    let axis_color = egui::Color32::from_rgba_premultiplied(120, 120, 120, 100);
-
-    let grid_count = 10;
-    let cell_px = (rect.width().min(rect.height()) / (grid_count as f32 * 2.0))
-        * (5.0 / viewport.orbit.distance).clamp(0.3, 3.0);
-
-    // Grid lines
-    for i in -grid_count..=grid_count {
-        let offset = i as f32 * cell_px;
-        let color = if i == 0 { axis_color } else { grid_color };
-
-        // Horizontal
-        painter.line_segment(
-            [
-                egui::pos2(rect.left(), center.y + offset),
-                egui::pos2(rect.right(), center.y + offset),
-            ],
-            egui::Stroke::new(if i == 0 { 1.5 } else { 0.5 }, color),
-        );
-
-        // Vertical
-        painter.line_segment(
-            [
-                egui::pos2(center.x + offset, rect.top()),
-                egui::pos2(center.x + offset, rect.bottom()),
-            ],
-            egui::Stroke::new(if i == 0 { 1.5 } else { 0.5 }, color),
-        );
+/// Draw world-space lines.
+fn draw_lines(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    view_proj: hisab::Mat4,
+    lines: &[(hisab::Vec3, hisab::Vec3, [f32; 4])],
+    width: f32,
+) {
+    for &(start, end, color) in lines {
+        if let Some(points) =
+            renderer::project_line(start, end, view_proj, rect.width(), rect.height())
+        {
+            painter.line_segment(
+                points.map(|(x, y)| rect.min + egui::vec2(x, y)),
+                egui::Stroke::new(width, to_color32(color)),
+            );
+        }
     }
 }
 
-/// Draw a placeholder for scene entities (replaced by soorat 3D rendering later).
-fn draw_scene_placeholder(painter: &egui::Painter, rect: egui::Rect, viewport: &ViewportState) {
-    let center = rect.center();
+/// Draw a marker for every entity, and the gizmo at the primary selection.
+fn draw_entities(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    viewport: &ViewportState,
+    view_proj: hisab::Mat4,
+    world: &kiran::World,
+    entities: &[kiran::Entity],
+    state: &EditorState,
+) {
+    let visuals = renderer::collect_entity_visuals(world, entities, &state.selected_all());
+    for visual in &visuals {
+        if let Some((x, y, _)) =
+            renderer::world_to_screen(visual.position, view_proj, rect.width(), rect.height())
+        {
+            let radius = if visual.selected {
+                SELECTED_MARKER_RADIUS
+            } else {
+                MARKER_RADIUS
+            };
+            painter.circle_filled(
+                rect.min + egui::vec2(x, y),
+                radius,
+                to_color32(visual.color),
+            );
+        }
+    }
 
-    // Origin marker
-    let origin_size = 4.0;
-    painter.circle_filled(center, origin_size, egui::Color32::from_rgb(200, 200, 200));
+    let primary = state.selected().map(|e| e.id());
+    if let Some(visual) = visuals.iter().find(|v| Some(v.entity_id) == primary) {
+        // Scaled with the distance, to keep its size on screen.
+        let scale = viewport.camera.position.distance(visual.position) * 0.15;
+        let gizmo = renderer::build_gizmo_lines(visual.position, viewport.gizmo_mode, scale);
+        draw_lines(painter, rect, view_proj, &gizmo, 2.0);
+    }
+}
 
-    // Camera direction indicator
-    let yaw = viewport.orbit.yaw;
-    let arrow_len = 30.0;
-    painter.arrow(
-        center,
-        egui::vec2(yaw.sin() * arrow_len, -yaw.cos() * arrow_len),
-        egui::Stroke::new(1.5, egui::Color32::from_rgb(100, 150, 255)),
-    );
+fn to_color32([r, g, b, a]: [f32; 4]) -> egui::Color32 {
+    egui::Rgba::from_rgba_unmultiplied(r, g, b, a).into()
 }
 
 /// Draw the active gizmo mode indicator in the corner.
@@ -181,20 +246,29 @@ fn draw_info_overlay(painter: &egui::Painter, rect: egui::Rect, viewport: &Viewp
 mod tests {
     use super::*;
 
-    #[test]
-    fn viewport_state_defaults() {
-        let vp = ViewportState::default();
-        assert!(vp.show_grid);
-        assert_eq!(vp.gizmo_mode, GizmoMode::Translate);
+    /// Where a point in front of the camera appears on a 100x100 screen.
+    fn project(viewport: &ViewportState) -> (f32, f32) {
+        let near_side = viewport.camera.position.normalize();
+        let view_proj = viewport.camera.view_projection();
+        let (x, y, _) = renderer::world_to_screen(near_side, view_proj, 100.0, 100.0).unwrap();
+        (x, y)
     }
 
     #[test]
-    fn rotate_updates_camera() {
-        let mut vp = ViewportState::default();
-        let start_yaw = vp.orbit.yaw;
-        vp.rotate(50.0, 0.0);
-        assert_ne!(vp.orbit.yaw, start_yaw);
-        assert!(vp.camera.position.x.is_finite());
+    fn the_scene_follows_the_pointer_when_dragged() {
+        for (dx, dy) in [(20.0, 0.0), (0.0, 20.0)] {
+            let mut vp = ViewportState::default();
+            let point = vp.camera.position.normalize();
+            let (x0, y0) = project(&vp);
+            vp.rotate(dx, dy);
+            let view_proj = vp.camera.view_projection();
+            let (x, y, _) = renderer::world_to_screen(point, view_proj, 100.0, 100.0).unwrap();
+            if dx > 0.0 {
+                assert!(x > x0 + 0.1, "dragged right, moved from {x0} to {x}");
+            } else {
+                assert!(y > y0 + 0.1, "dragged down, moved from {y0} to {y}");
+            }
+        }
     }
 
     #[test]
@@ -204,14 +278,5 @@ mod tests {
         assert_eq!(vp.orbit.distance, vp.orbit.min_distance);
         vp.zoom(-10000.0);
         assert_eq!(vp.orbit.distance, vp.orbit.max_distance);
-    }
-
-    #[test]
-    fn grid_toggle() {
-        let vp = ViewportState {
-            show_grid: false,
-            ..Default::default()
-        };
-        assert!(!vp.show_grid);
     }
 }

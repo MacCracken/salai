@@ -11,9 +11,16 @@ pub struct ComponentInfo {
 }
 
 /// Gather component information for an entity.
+///
+/// Returns nothing for a dead entity.
 #[must_use]
 pub fn inspect_entity(world: &World, entity: kiran::Entity) -> Vec<ComponentInfo> {
     let mut components = Vec::with_capacity(5);
+    // Component lookups only go by index, so a stale handle would show the
+    // entity that reuses its slot.
+    if !world.is_alive(entity) {
+        return components;
+    }
 
     if let Some(name) = world.get_component::<Name>(entity) {
         components.push(ComponentInfo {
@@ -48,8 +55,14 @@ pub fn inspect_entity(world: &World, entity: kiran::Entity) -> Vec<ComponentInfo
         components.push(ComponentInfo {
             name: "Material",
             details: format!(
-                "color: [{:.2}, {:.2}, {:.2}, {:.2}] tex: {}",
-                mat.color[0], mat.color[1], mat.color[2], mat.color[3], tex
+                "color: [{:.2}, {:.2}, {:.2}, {:.2}] tex: {} metallic: {:.2} roughness: {:.2}",
+                mat.color[0],
+                mat.color[1],
+                mat.color[2],
+                mat.color[3],
+                tex,
+                mat.metallic,
+                mat.roughness
             ),
         });
     }
@@ -112,6 +125,7 @@ mod tests {
         let info = inspect_entity(&world, e);
         assert_eq!(info.len(), 1);
         assert!(info[0].details.contains("brick.png"));
+        assert!(info[0].details.contains("metallic: 0.00 roughness: 0.50"));
     }
 
     #[test]

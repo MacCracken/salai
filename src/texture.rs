@@ -48,27 +48,27 @@ pub fn generate_thumbnail(
 }
 
 /// Compute the average color of an RGBA pixel buffer.
+///
+/// Only the first `width * height` pixels count. Returns opaque black if the
+/// image is empty or `data` is too short for it.
 #[must_use]
 pub fn average_color(data: &[u8], width: u32, height: u32) -> [u8; 4] {
-    let pixel_count = (width as u64) * (height as u64);
-    if pixel_count == 0 || data.len() < (pixel_count as usize * 4) {
+    let pixels = data.as_chunks::<4>().0;
+    let count = (width as usize)
+        .checked_mul(height as usize)
+        .filter(|&count| count > 0);
+    let Some(pixels) = count.and_then(|count| pixels.get(..count)) else {
         return [0, 0, 0, 255];
-    }
+    };
 
-    let (mut r, mut g, mut b, mut a) = (0u64, 0u64, 0u64, 0u64);
-    for pixel in data.chunks_exact(4) {
-        r += pixel[0] as u64;
-        g += pixel[1] as u64;
-        b += pixel[2] as u64;
-        a += pixel[3] as u64;
+    let mut sums = [0u64; 4];
+    for pixel in pixels {
+        for (sum, &channel) in sums.iter_mut().zip(pixel) {
+            *sum += u64::from(channel);
+        }
     }
-
-    [
-        (r / pixel_count) as u8,
-        (g / pixel_count) as u8,
-        (b / pixel_count) as u8,
-        (a / pixel_count) as u8,
-    ]
+    let count = pixels.len() as u64;
+    sums.map(|sum| ((sum + count / 2) / count) as u8)
 }
 
 /// Build a `TextureInfo` from raw RGBA pixel data.
@@ -169,18 +169,15 @@ mod tests {
     fn thumbnail_small_passthrough() {
         let data = white_2x2();
         let thumb = generate_thumbnail(data, 2, 2, 256).unwrap();
-        assert_eq!(thumb.width, 2);
-        assert_eq!(thumb.height, 2);
+        assert_eq!(thumb.width(), 2);
+        assert_eq!(thumb.height(), 2);
     }
 
     #[test]
     fn thumbnail_resize_preserves_aspect() {
         let data = vec![128u8; 100 * 50 * 4];
         let thumb = generate_thumbnail(data, 100, 50, 20).unwrap();
-        assert!(thumb.width <= 20);
-        assert!(thumb.height <= 20);
-        // 2:1 aspect ratio
-        assert!(thumb.width >= thumb.height);
+        assert_eq!((thumb.width(), thumb.height()), (20, 10));
     }
 
     #[test]
@@ -195,6 +192,26 @@ mod tests {
         let data = white_2x2();
         let avg = average_color(&data, 2, 2);
         assert_eq!(avg, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn average_color_ignores_bytes_after_the_image() {
+        // 2x2 mid-grey, followed by white padding.
+        let mut data = vec![128u8; 16];
+        data.extend_from_slice(&[255; 48]);
+        assert_eq!(average_color(&data, 2, 2), [128; 4]);
+    }
+
+    #[test]
+    fn average_color_rounds_to_nearest() {
+        let data = [[254u8; 4], [255; 4], [255; 4]].concat();
+        assert_eq!(average_color(&data, 3, 1), [255; 4]);
+    }
+
+    #[test]
+    fn average_color_of_impossible_dimensions() {
+        assert_eq!(average_color(&[9; 16], 1 << 31, 1 << 31), [0, 0, 0, 255]);
+        assert_eq!(average_color(&[9; 16], 2, 3), [0, 0, 0, 255]);
     }
 
     #[test]

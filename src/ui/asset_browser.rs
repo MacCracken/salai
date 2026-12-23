@@ -1,4 +1,4 @@
-//! Asset browser panel — scan directories and preview textures/audio/scenes.
+//! Asset browser panel — lists the textures, audio files and scenes in a folder.
 
 use std::path::{Path, PathBuf};
 
@@ -71,40 +71,49 @@ pub struct AssetBrowser {
     pub selected: Option<usize>,
     /// Filter by asset kind (None = show all).
     pub filter: Option<AssetKind>,
+    /// Why the last scan failed, if it did.
+    pub error: Option<String>,
 }
 
 impl AssetBrowser {
     /// Scan a directory for assets.
+    ///
+    /// If it cannot be read, the current listing is kept and
+    /// [`error`](Self::error) says why.
     pub fn scan(&mut self, dir: &Path) {
+        let read_dir = match std::fs::read_dir(dir) {
+            Ok(read_dir) => read_dir,
+            Err(e) => {
+                tracing::warn!(dir = %dir.display(), error = %e, "cannot scan asset directory");
+                self.error = Some(format!("Cannot read {}: {e}", dir.display()));
+                return;
+            }
+        };
         self.root = Some(dir.to_path_buf());
         self.entries.clear();
         self.selected = None;
+        self.error = None;
 
-        if let Ok(read_dir) = std::fs::read_dir(dir) {
-            for entry in read_dir.flatten() {
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
-                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-                let kind = AssetKind::from_extension(ext);
-                if kind == AssetKind::Unknown {
-                    continue;
-                }
-                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("?")
-                    .to_string();
-
-                self.entries.push(AssetEntry {
-                    name,
-                    path,
-                    kind,
-                    size,
-                });
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            let kind = AssetKind::from_extension(ext);
+            if kind == AssetKind::Unknown {
+                continue;
             }
+            // Unlike `entry.metadata()`, this looks at the target of a symlink.
+            let Ok(metadata) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            self.entries.push(AssetEntry {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                path,
+                kind,
+                size: metadata.len(),
+            });
         }
 
         self.entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -135,21 +144,40 @@ impl AssetBrowser {
 #[must_use]
 pub fn format_size(bytes: u64) -> String {
     if bytes < 1024 {
-        format!("{bytes} B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+        return format!("{bytes} B");
     }
+    let mut size = bytes as f64 / 1024.0;
+    let mut unit = "KB";
+    for larger in ["MB", "GB"] {
+        // From here on, one decimal would show as 1024.0 of the smaller unit.
+        if size < 1023.95 {
+            break;
+        }
+        size /= 1024.0;
+        unit = larger;
+    }
+    format!("{size:.1} {unit}")
 }
 
 /// Render the asset browser panel.
-pub fn asset_browser_panel(ui: &mut egui::Ui, browser: &mut AssetBrowser) {
+///
+/// Returns whether the user wants to open another folder: the caller has to ask
+/// for it and [`scan`](AssetBrowser::scan) it, as a file dialog blocks the frame.
+#[must_use]
+pub fn asset_browser_panel(ui: &mut egui::Ui, browser: &mut AssetBrowser) -> bool {
+    let mut open_folder = false;
     ui.heading("Assets");
     ui.separator();
 
-    // Filter buttons
+    // Folder and filter buttons
     ui.horizontal(|ui| {
+        open_folder = ui.button("Open Folder...").clicked();
+        if let Some(root) = browser.root.clone()
+            && ui.button("Refresh").clicked()
+        {
+            browser.scan(&root);
+        }
+        ui.separator();
         if ui
             .selectable_label(browser.filter.is_none(), "All")
             .clicked()
@@ -167,9 +195,15 @@ pub fn asset_browser_panel(ui: &mut egui::Ui, browser: &mut AssetBrowser) {
     });
     ui.separator();
 
+    if let Some(error) = &browser.error {
+        ui.colored_label(ui.visuals().error_fg_color, error);
+    }
     if browser.entries.is_empty() {
-        ui.label("No assets loaded. Use File > Open to set asset directory.");
-        return;
+        ui.label(match &browser.root {
+            Some(root) => format!("No assets in {}", root.display()),
+            None => "No asset folder open.".to_string(),
+        });
+        return open_folder;
     }
 
     // Pre-compute filtered indices to avoid borrow conflict
@@ -183,23 +217,37 @@ pub fn asset_browser_panel(ui: &mut egui::Ui, browser: &mut AssetBrowser) {
 
     ui.label(format!("{} assets", filtered_indices.len()));
 
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        for &idx in &filtered_indices {
-            let entry = &browser.entries[idx];
-            let selected = browser.selected == Some(idx);
-            let name = entry.name.clone();
-            let kind = entry.kind;
-            let size = entry.size;
+    // Details of the selected asset. Above the list, because the list takes all
+    // remaining height: anything below it would make the panel grow every frame.
+    if let Some(asset) = browser.selected_asset() {
+        ui.label(format!(
+            "{:?}, {}: {}",
+            asset.kind,
+            format_size(asset.size),
+            asset.path.display()
+        ));
+        ui.separator();
+    }
 
+    let row_height = ui.spacing().interact_size.y;
+    let list = egui::ScrollArea::vertical()
+        .id_salt("assets")
+        .auto_shrink(false);
+    list.show_rows(ui, row_height, filtered_indices.len(), |ui, rows| {
+        for &idx in &filtered_indices[rows] {
+            let entry = &browser.entries[idx];
             ui.horizontal(|ui| {
-                ui.colored_label(kind.color(), kind.label());
-                if ui.selectable_label(selected, &name).clicked() {
+                ui.colored_label(entry.kind.color(), entry.kind.label());
+                if ui
+                    .selectable_label(browser.selected == Some(idx), &entry.name)
+                    .clicked()
+                {
                     browser.selected = Some(idx);
-                    tracing::debug!(asset = %name, kind = ?kind, "asset selected");
+                    tracing::debug!(asset = %entry.name, kind = ?entry.kind, "asset selected");
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        egui::RichText::new(format_size(size))
+                        egui::RichText::new(format_size(entry.size))
                             .small()
                             .color(egui::Color32::GRAY),
                     );
@@ -207,18 +255,7 @@ pub fn asset_browser_panel(ui: &mut egui::Ui, browser: &mut AssetBrowser) {
             });
         }
     });
-
-    // Preview area for selected asset
-    if let Some(asset) = browser.selected_asset() {
-        ui.separator();
-        ui.label(format!("Selected: {}", asset.name));
-        ui.label(format!(
-            "Type: {:?}  Size: {}",
-            asset.kind,
-            format_size(asset.size)
-        ));
-        ui.label(format!("Path: {}", asset.path.display()));
-    }
+    open_folder
 }
 
 #[cfg(test)]
@@ -246,6 +283,10 @@ mod tests {
         assert_eq!(format_size(100), "100 B");
         assert_eq!(format_size(1536), "1.5 KB");
         assert_eq!(format_size(1_500_000), "1.4 MB");
+        assert_eq!(format_size(1023), "1023 B");
+        assert_eq!(format_size(1_048_575), "1.0 MB");
+        assert_eq!(format_size(5 << 30), "5.0 GB");
+        assert_eq!(format_size(5 << 40), "5120.0 GB");
     }
 
     #[test]
@@ -261,6 +302,45 @@ mod tests {
         let mut browser = AssetBrowser::default();
         browser.scan(Path::new("/nonexistent/dir"));
         assert!(browser.entries.is_empty());
+        assert!(browser.root.is_none());
+        assert!(browser.error.unwrap().contains("/nonexistent/dir"));
+    }
+
+    #[test]
+    fn browser_scan_lists_assets_only() {
+        let dir = std::env::temp_dir().join(format!("salai-{}-assets", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder.png")).unwrap();
+        for (name, size) in [("b.wav", 10), ("a.PNG", 2000), ("notes.txt", 5)] {
+            std::fs::write(dir.join(name), vec![0; size]).unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("a.PNG"), dir.join("link.png")).unwrap();
+
+        let mut browser = AssetBrowser::default();
+        browser.scan(&dir);
+        let found: Vec<_> = browser
+            .entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.kind, e.size))
+            .collect();
+        let mut expected = vec![
+            ("a.PNG", AssetKind::Texture, 2000),
+            ("b.wav", AssetKind::Audio, 10),
+        ];
+        if cfg!(unix) {
+            expected.push(("link.png", AssetKind::Texture, 2000)); // the target's size
+        }
+        assert_eq!(found, expected);
+
+        // A failed scan reports the problem and keeps the listing.
+        browser.scan(&dir.join("missing"));
+        assert!(browser.error.is_some());
+        assert_eq!(browser.root.as_deref(), Some(dir.as_path()));
+        assert_eq!(browser.entries.len(), expected.len());
+
+        browser.scan(&dir);
+        assert!(browser.error.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

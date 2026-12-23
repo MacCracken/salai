@@ -1,26 +1,37 @@
 //! Editor toolbar — play/pause/step controls and gizmo mode selector.
 
+use super::AppCommand;
 use crate::editor::{EditorApp, PlayState};
 use crate::viewport::{GizmoMode, ViewportState};
 
-/// Render the editor toolbar.
-pub fn toolbar(
+/// Gizmo modes and their button labels.
+const GIZMO_MODES: [(GizmoMode, &str); 3] = [
+    (GizmoMode::Translate, "Move"),
+    (GizmoMode::Rotate, "Rotate"),
+    (GizmoMode::Scale, "Scale"),
+];
+
+/// Label of the button that starts or pauses the simulation.
+fn play_label(state: PlayState) -> &'static str {
+    match state {
+        PlayState::Editing => "Play",
+        PlayState::Playing => "Pause",
+        PlayState::Paused => "Resume",
+    }
+}
+
+/// Render the editor toolbar. Chosen commands are pushed onto `commands`.
+pub(super) fn toolbar(
     ui: &mut egui::Ui,
     editor: &mut EditorApp,
     viewport: &mut ViewportState,
-    history: &mut muharrir::History,
+    commands: &mut Vec<AppCommand>,
 ) {
     ui.horizontal(|ui| {
         // Play/Pause/Stop controls
         ui.group(|ui| {
             ui.horizontal(|ui| {
-                let play_label = match editor.state.play_state {
-                    PlayState::Editing => "Play",
-                    PlayState::Playing => "Pause",
-                    PlayState::Paused => "Resume",
-                };
-
-                if ui.button(play_label).clicked() {
+                if ui.button(play_label(editor.state.play_state)).clicked() {
                     editor.state.toggle_play();
                     tracing::info!(state = ?editor.state.play_state, "play state toggled");
                 }
@@ -50,16 +61,7 @@ pub fn toolbar(
         // Add entity button
         ui.group(|ui| {
             if ui.button("+ Entity").clicked() {
-                let name = format!("Entity {}", editor.entity_count() + 1);
-                if let Err(e) = crate::scene_edit::add_entity(
-                    &mut editor.world,
-                    &mut editor.tracked_entities,
-                    history,
-                    &name,
-                ) {
-                    tracing::error!(error = %e, "failed to add entity");
-                }
-                tracing::info!(name, "entity added from toolbar");
+                commands.push(AppCommand::AddEntity);
             }
         });
 
@@ -69,12 +71,7 @@ pub fn toolbar(
         ui.group(|ui| {
             ui.horizontal(|ui| {
                 ui.label("Gizmo:");
-                let modes = [
-                    (GizmoMode::Translate, "Move"),
-                    (GizmoMode::Rotate, "Rotate"),
-                    (GizmoMode::Scale, "Scale"),
-                ];
-                for (mode, label) in modes {
+                for (mode, label) in GIZMO_MODES {
                     if ui
                         .selectable_label(viewport.gizmo_mode == mode, label)
                         .clicked()
@@ -105,35 +102,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn toolbar_play_label_editing() {
-        let editor = EditorApp::new();
-        let label = match editor.state.play_state {
-            PlayState::Editing => "Play",
-            PlayState::Playing => "Pause",
-            PlayState::Paused => "Resume",
-        };
-        assert_eq!(label, "Play");
+    fn play_button_names_what_it_does_next() {
+        let mut state = crate::editor::EditorState::default();
+        assert_eq!(play_label(state.play_state), "Play");
+        state.toggle_play();
+        assert_eq!(play_label(state.play_state), "Pause");
+        state.toggle_play();
+        assert_eq!(play_label(state.play_state), "Resume");
     }
 
     #[test]
-    fn toolbar_play_label_playing() {
-        let mut editor = EditorApp::new();
-        editor.state.toggle_play();
-        let label = match editor.state.play_state {
-            PlayState::Editing => "Play",
-            PlayState::Playing => "Pause",
-            PlayState::Paused => "Resume",
-        };
-        assert_eq!(label, "Pause");
-    }
-
-    #[test]
-    fn toolbar_gizmo_modes() {
-        let modes = [
-            (GizmoMode::Translate, "Move"),
-            (GizmoMode::Rotate, "Rotate"),
-            (GizmoMode::Scale, "Scale"),
-        ];
-        assert_eq!(modes.len(), 3);
+    fn every_gizmo_mode_can_be_selected() {
+        let mut viewport = ViewportState::default();
+        for (mode, _) in GIZMO_MODES {
+            assert_eq!(viewport.gizmo_mode, mode);
+            viewport.cycle_gizmo();
+        }
+        assert_eq!(viewport.gizmo_mode, GIZMO_MODES[0].0);
     }
 }

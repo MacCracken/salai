@@ -155,7 +155,10 @@ fn trait_group_section(ui: &mut egui::Ui, npc: &mut NpcPersonality, group: &Trai
         format!("{avg:+.1}")
     };
 
+    // The title changes with the average; the id must not, or a slider drag
+    // would lose its widget halfway.
     egui::CollapsingHeader::new(format!("{} ({})", group.label, avg_label))
+        .id_salt(group.label)
         .default_open(true)
         .show(ui, |ui| {
             for &kind in group.traits {
@@ -172,12 +175,18 @@ fn trait_slider(ui: &mut egui::Ui, npc: &mut NpcPersonality, kind: TraitKind) {
     ui.horizontal(|ui| {
         ui.label(trait_label(kind));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // The slider comes first, at the right edge: next to a label it would
+            // move whenever the level changes, and the pointer change it back.
+            ui.add(
+                egui::Slider::new(&mut index, 0.0..=4.0)
+                    .step_by(1.0)
+                    .show_value(false),
+            );
             ui.colored_label(level_color(current), level_label(current));
-            ui.add(egui::Slider::new(&mut index, 0.0..=4.0).show_value(false));
         });
     });
 
-    let new_level = index_to_level(index as usize);
+    let new_level = index_to_level(index.round() as usize);
     if new_level != current {
         npc.set_trait(kind, new_level);
         tracing::debug!(?kind, ?new_level, "trait changed");
@@ -304,6 +313,54 @@ mod tests {
             }
         }
         assert_eq!(covered.len(), 15);
+    }
+
+    #[test]
+    fn a_held_slider_keeps_its_level() {
+        let ctx = egui::Context::default();
+        let mut npc = NpcPersonality::new("NPC");
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut slider = egui::Rect::NOTHING;
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.horizontal(|ui| ui.set_width(400.0));
+                trait_slider(ui, &mut npc, TraitKind::Warmth);
+                slider = ui.min_rect();
+            });
+            output.textures_delta.clear();
+            (slider, npc.get_trait(TraitKind::Warmth))
+        };
+        frame(vec![]);
+        let (row, _) = frame(vec![]);
+        let y = row.bottom() - 9.0;
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        let mut levels = std::collections::HashSet::new();
+        for x in (row.left() as i32 + 180..row.right() as i32).step_by(3) {
+            let pos = egui::pos2(x as f32, y);
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            frame(vec![button(pos, true)]);
+            frame(vec![]);
+            let (_, level) = frame(vec![]);
+            for _ in 0..4 {
+                assert_eq!(frame(vec![]).1, level, "pointer held at {x}");
+            }
+            frame(vec![button(pos, false)]);
+            levels.insert(level_to_index(level));
+        }
+        assert_eq!(levels.len(), 5, "every level can be reached: {levels:?}");
     }
 
     #[test]

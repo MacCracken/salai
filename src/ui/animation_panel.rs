@@ -60,7 +60,7 @@ pub enum EasingMode {
     EaseIn,
     /// Quadratic ease-out.
     EaseOut,
-    /// Quadratic ease-in-out.
+    /// Cubic smoothstep ease-in-out.
     EaseInOut,
     /// Cubic ease-in.
     EaseInCubic,
@@ -122,16 +122,32 @@ pub struct AnimKeyframe {
     pub easing: EasingMode,
 }
 
+/// Keyframes closer together than this, in seconds, count as simultaneous.
+const SAME_TIME: f32 = 1e-4;
+
+/// Property name [`AnimationEditor::load_clip`] gives to rotation tracks.
+const ROTATION: &str = "Rotation";
+
+/// Interpolate two rotations (quaternions as x, y, z, w) along the shortest arc,
+/// as soorat does during playback.
+fn slerp(a: [f32; 4], b: [f32; 4], t: f32) -> Option<Vec<f32>> {
+    let [a, b] = [a, b].map(hisab::Quat::from_array);
+    // A zero quaternion is not a rotation and has no direction to turn towards.
+    let valid = |q: hisab::Quat| q.is_finite() && q.length_squared() > f32::EPSILON;
+    (valid(a) && valid(b)).then(|| a.normalize().slerp(b.normalize(), t).to_array().to_vec())
+}
+
 /// Sample a track's values at an arbitrary time using eased interpolation.
 ///
-/// Returns `None` if the track has no keyframes.
+/// Rotation tracks turn along the shortest arc, all others are interpolated
+/// per component. Returns `None` if the track has no keyframes.
 #[must_use]
 pub fn sample_track(track: &AnimTrack, time: f32) -> Option<Vec<f32>> {
     let keys = &track.keyframes;
     if keys.is_empty() {
         return None;
     }
-    if keys.len() == 1 || time <= keys[0].time {
+    if keys.len() == 1 || time <= keys[0].time || time.is_nan() {
         return Some(keys[0].values.clone());
     }
     if time >= keys[keys.len() - 1].time {
@@ -148,6 +164,13 @@ pub fn sample_track(track: &AnimTrack, time: f32) -> Option<Vec<f32>> {
     }
     let raw_t = (time - a.time) / span;
     let t = a.easing.apply(raw_t);
+
+    if track.property == ROTATION
+        && let (Ok(from), Ok(to)) = (a.values[..].try_into(), b.values[..].try_into())
+        && let Some(rotation) = slerp(from, to, t)
+    {
+        return Some(rotation);
+    }
 
     Some(
         a.values
@@ -190,6 +213,8 @@ impl AnimationEditor {
     }
 
     /// Advance the playhead by dt seconds (when playing).
+    ///
+    /// Loops at both ends, so a negative speed plays the clip backwards.
     pub fn tick(&mut self, dt: f32) {
         if !self.playing {
             return;
@@ -197,25 +222,50 @@ impl AnimationEditor {
         if let Some(clip) = &self.clip
             && clip.duration > 0.0
         {
-            self.playhead += dt * self.speed;
-            if self.playhead > clip.duration {
-                self.playhead %= clip.duration;
+            if !self.playhead.is_finite() {
+                self.playhead = 0.0;
+            }
+            let next = self.playhead + dt * self.speed;
+            if (0.0..=clip.duration).contains(&next) {
+                self.playhead = next;
+            } else if next.is_finite() {
+                self.playhead = next.rem_euclid(clip.duration);
             }
         }
     }
 
     /// Add a keyframe to a track at the current playhead position.
+    ///
+    /// Replaces the values of a keyframe that is already there. Values that are
+    /// not finite, or do not match the track's other keyframes in number, are
+    /// ignored with a warning.
     pub fn add_keyframe(&mut self, track_index: usize, values: Vec<f32>) {
         if let Some(clip) = &mut self.clip
             && let Some(track) = clip.tracks.get_mut(track_index)
         {
-            track.keyframes.push(AnimKeyframe {
-                time: self.playhead,
-                values,
-                easing: EasingMode::default(),
-            });
-            track.keyframes.sort_by(|a, b| a.time.total_cmp(&b.time));
-            tracing::debug!(track = track_index, time = self.playhead, "keyframe added");
+            let time = self.playhead;
+            let keys = &mut track.keyframes;
+            let fits = keys.first().is_none_or(|k| k.values.len() == values.len());
+            if !fits || !time.is_finite() || !values.iter().all(|v| v.is_finite()) {
+                tracing::warn!(track = track_index, time, ?values, "keyframe rejected");
+                return;
+            }
+            let next = keys.partition_point(|k| k.time <= time + SAME_TIME);
+            if let Some(key) = keys[..next].last_mut()
+                && key.time >= time - SAME_TIME
+            {
+                key.values = values;
+            } else {
+                keys.insert(
+                    next,
+                    AnimKeyframe {
+                        time,
+                        values,
+                        easing: EasingMode::default(),
+                    },
+                );
+            }
+            tracing::debug!(track = track_index, time, "keyframe set");
         }
     }
 
@@ -262,7 +312,7 @@ pub fn animation_panel(ui: &mut egui::Ui, editor: &mut AnimationEditor) {
         ui.add(
             egui::DragValue::new(&mut editor.speed)
                 .speed(0.1)
-                .range(0.1..=4.0),
+                .range(-4.0..=4.0),
         );
     });
 
@@ -378,8 +428,97 @@ mod tests {
             playing: true,
             ..Default::default()
         };
-        e.tick(1.5);
-        assert!(e.playhead < 1.0);
+        e.tick(1.25);
+        assert!((e.playhead - 0.25).abs() < 1e-6);
+
+        e.speed = -1.0;
+        e.tick(0.5);
+        assert!((e.playhead - 0.75).abs() < 1e-6, "{}", e.playhead);
+    }
+
+    #[test]
+    fn tick_ignores_values_that_are_not_finite() {
+        let mut e = AnimationEditor {
+            clip: Some(AnimClipState {
+                name: "test".into(),
+                duration: 1.0,
+                tracks: vec![],
+            }),
+            playhead: 0.5,
+            playing: true,
+            ..Default::default()
+        };
+        e.tick(f32::NAN);
+        e.tick(f32::INFINITY);
+        assert_eq!(e.playhead, 0.5);
+
+        e.playhead = f32::NAN;
+        e.tick(0.25);
+        assert_eq!(e.playhead, 0.25);
+    }
+
+    fn track(property: &str, keys: &[(f32, &[f32])]) -> AnimTrack {
+        AnimTrack {
+            target: "Joint 0".into(),
+            property: property.into(),
+            keyframes: keys
+                .iter()
+                .map(|&(time, values)| AnimKeyframe {
+                    time,
+                    values: values.to_vec(),
+                    easing: EasingMode::Linear,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn rotations_turn_along_the_shortest_arc() {
+        let length = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let identity: &[f32] = &[0.0, 0.0, 0.0, 1.0];
+
+        // The same rotation with opposite signs: nothing turns.
+        let same = track(ROTATION, &[(0.0, identity), (1.0, &[0.0, 0.0, 0.0, -1.0])]);
+        let v = sample_track(&same, 0.5).unwrap();
+        assert!((v[3].abs() - 1.0).abs() < 1e-5, "{v:?}");
+
+        // Half of a half turn around Y is a quarter turn.
+        let half_turn = track(ROTATION, &[(0.0, identity), (1.0, &[0.0, 1.0, 0.0, 0.0])]);
+        let v = sample_track(&half_turn, 0.5).unwrap();
+        assert!((length(&v) - 1.0).abs() < 1e-5, "{v:?}");
+        assert!((v[1].abs() - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+
+        // Other properties keep their plain per-component interpolation.
+        let color = track("Color", &[(0.0, identity), (1.0, &[0.0, 1.0, 0.0, 0.0])]);
+        assert_eq!(sample_track(&color, 0.5).unwrap(), [0.0, 0.5, 0.0, 0.5]);
+    }
+
+    #[test]
+    fn loaded_rotation_channels_are_recognized() {
+        let property = soorat::animation::AnimationProperty::Rotation;
+        assert_eq!(format!("{property:?}"), ROTATION);
+    }
+
+    #[test]
+    fn adding_at_an_existing_key_replaces_its_values() {
+        let mut e = AnimationEditor {
+            clip: Some(AnimClipState {
+                name: "test".into(),
+                duration: 2.0,
+                tracks: vec![track("T", &[(0.0, &[0.0]), (1.0, &[1.0])])],
+            }),
+            ..Default::default()
+        };
+        e.clip.as_mut().unwrap().tracks[0].keyframes[0].easing = EasingMode::Smooth;
+
+        e.add_keyframe(0, vec![7.0]);
+        e.add_keyframe(0, vec![1.0, 2.0]); // wrong number of values
+        e.add_keyframe(0, vec![f32::NAN]);
+
+        let keys = &e.clip.as_ref().unwrap().tracks[0].keyframes;
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0].values, [7.0]);
+        assert_eq!(keys[0].easing, EasingMode::Smooth);
     }
 
     #[test]

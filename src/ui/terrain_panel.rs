@@ -1,6 +1,6 @@
 //! Terrain/landscape editing panel — brush tools, heightmap editing, preview.
 //!
-//! Consumes soorat's `TerrainConfig`, `TerrainData`, and `generate_terrain()`.
+//! Builds soorat's `TerrainConfig` from the editor's settings.
 
 use serde::{Deserialize, Serialize};
 
@@ -75,11 +75,27 @@ impl Default for TerrainEditor {
     }
 }
 
+/// Largest grid dimension, in cells.
+pub const MAX_TERRAIN_CELLS: u32 = 4096;
+
+/// Most noise layers [`TerrainEditor::generate_fbm`] adds up.
+const MAX_OCTAVES: usize = 16;
+
+/// Keeps noise samples off the integer lattice, where Perlin noise is always 0.
+const NOISE_OFFSET: (f64, f64) = (0.37, 0.73);
+
 impl TerrainEditor {
     /// Create a new terrain editor with a flat heightmap.
+    ///
+    /// Dimensions are limited to [`MAX_TERRAIN_CELLS`].
     #[must_use]
     pub fn new(width: u32, depth: u32) -> Self {
-        let size = ((width + 1) * (depth + 1)) as usize;
+        if width.max(depth) > MAX_TERRAIN_CELLS {
+            tracing::warn!(width, depth, "terrain size limited to {MAX_TERRAIN_CELLS}");
+        }
+        let width = width.min(MAX_TERRAIN_CELLS);
+        let depth = depth.min(MAX_TERRAIN_CELLS);
+        let size = (width as usize + 1) * (depth as usize + 1);
         Self {
             width,
             depth,
@@ -93,18 +109,37 @@ impl TerrainEditor {
         }
     }
 
+    /// Position of a grid point in the heightmap, or `None` outside of the grid.
+    #[inline]
+    fn index(&self, x: u32, z: u32) -> Option<usize> {
+        if x > self.width || z > self.depth {
+            return None;
+        }
+        let cols = self.width as usize + 1;
+        let index = (z as usize).checked_mul(cols)?.checked_add(x as usize)?;
+        // `heights` is public, and may not match the dimensions.
+        (index < self.heights.len()).then_some(index)
+    }
+
     /// Apply the current brush at a grid position.
+    ///
+    /// Does nothing if the position or a brush setting is not finite, or the
+    /// radius is not positive.
     pub fn apply_brush(&mut self, cx: f32, cz: f32) {
-        let cols = self.width + 1;
-        let rows = self.depth + 1;
         let r = self.brush_radius;
         let strength = self.brush_strength * 0.1;
+        let settings = [cx, cz, r, strength, self.flatten_height];
+        if r <= 0.0 || !settings.iter().all(|v| v.is_finite()) {
+            return;
+        }
 
         let min_x = ((cx - r).floor().max(0.0)) as u32;
-        let max_x = ((cx + r).ceil().min(cols as f32 - 1.0)) as u32;
+        let max_x = ((cx + r).ceil().min(self.width as f32)) as u32;
         let min_z = ((cz - r).floor().max(0.0)) as u32;
-        let max_z = ((cz + r).ceil().min(rows as f32 - 1.0)) as u32;
+        let max_z = ((cz + r).ceil().min(self.depth as f32)) as u32;
 
+        // Written back at the end: smoothing must not read its own results.
+        let mut changes = Vec::new();
         for z in min_z..=max_z {
             for x in min_x..=max_x {
                 let dx = x as f32 - cx;
@@ -113,44 +148,35 @@ impl TerrainEditor {
                 if dist > r {
                     continue;
                 }
-                let falloff = 1.0 - (dist / r);
-                let idx = (z * cols + x) as usize;
-                if idx >= self.heights.len() {
+                let amount = strength * (1.0 - dist / r);
+                let Some(idx) = self.index(x, z) else {
                     continue;
-                }
-
-                match self.brush {
-                    BrushTool::Raise => self.heights[idx] += strength * falloff,
-                    BrushTool::Lower => self.heights[idx] -= strength * falloff,
-                    BrushTool::Smooth => {
-                        let avg = self.neighbor_average(x, z);
-                        self.heights[idx] += (avg - self.heights[idx]) * strength * falloff;
-                    }
-                    BrushTool::Flatten => {
-                        let diff = self.flatten_height - self.heights[idx];
-                        self.heights[idx] += diff * strength * falloff;
-                    }
-                    BrushTool::Paint => {} // texture painting handled separately
-                }
+                };
+                let height = self.heights[idx];
+                let new_height = match self.brush {
+                    BrushTool::Raise => height + amount,
+                    BrushTool::Lower => height - amount,
+                    BrushTool::Smooth => height + (self.neighbor_average(x, z) - height) * amount,
+                    BrushTool::Flatten => height + (self.flatten_height - height) * amount,
+                    BrushTool::Paint => continue, // texture painting handled separately
+                };
+                changes.push((idx, new_height));
             }
         }
-        self.dirty = true;
+        self.dirty |= !changes.is_empty();
+        for (idx, height) in changes {
+            self.heights[idx] = height;
+        }
     }
 
-    /// Get the average height of neighbors at a grid position.
+    /// Get the average height of the 3x3 block around a grid position.
     #[must_use]
     fn neighbor_average(&self, x: u32, z: u32) -> f32 {
-        let cols = self.width + 1;
-        let rows = self.depth + 1;
         let mut sum = 0.0;
         let mut count = 0;
-
-        for dz in -1i32..=1 {
-            for dx in -1i32..=1 {
-                let nx = x as i32 + dx;
-                let nz = z as i32 + dz;
-                if nx >= 0 && nx < cols as i32 && nz >= 0 && nz < rows as i32 {
-                    let idx = (nz as u32 * cols + nx as u32) as usize;
+        for nz in z.saturating_sub(1)..=z.saturating_add(1) {
+            for nx in x.saturating_sub(1)..=x.saturating_add(1) {
+                if let Some(idx) = self.index(nx, nz) {
                     sum += self.heights[idx];
                     count += 1;
                 }
@@ -180,23 +206,14 @@ impl TerrainEditor {
     /// Generate procedural terrain using fractional Brownian motion (Perlin noise).
     ///
     /// - `frequency`: Controls the scale of features (higher = more detail).
-    /// - `octaves`: Number of noise layers (more = finer detail).
+    /// - `octaves`: Number of noise layers, 1 to 16 (more = finer detail).
     /// - `lacunarity`: Frequency multiplier per octave (typically 2.0).
     /// - `gain`: Amplitude multiplier per octave (typically 0.5).
     pub fn generate_fbm(&mut self, frequency: f64, octaves: usize, lacunarity: f64, gain: f64) {
-        let cols = (self.width + 1) as usize;
-        let rows = (self.depth + 1) as usize;
-
-        for z in 0..rows {
-            for x in 0..cols {
-                let nx = x as f64 * frequency / self.width as f64;
-                let nz = z as f64 * frequency / self.depth as f64;
-                let h =
-                    hisab::calc::fbm_2d(hisab::calc::perlin_2d, nx, nz, octaves, lacunarity, gain);
-                self.heights[z * cols + x] = h as f32;
-            }
-        }
-        self.dirty = true;
+        let octaves = octaves.clamp(1, MAX_OCTAVES);
+        self.generate(frequency, |x, z| {
+            hisab::calc::fbm_2d(hisab::calc::perlin_2d, x, z, octaves, lacunarity, gain)
+        });
         tracing::info!(
             frequency,
             octaves,
@@ -208,27 +225,28 @@ impl TerrainEditor {
 
     /// Generate terrain using simple Perlin noise at a given frequency.
     pub fn generate_perlin(&mut self, frequency: f64) {
-        let cols = (self.width + 1) as usize;
-        let rows = (self.depth + 1) as usize;
-
-        for z in 0..rows {
-            for x in 0..cols {
-                let nx = x as f64 * frequency / self.width as f64;
-                let nz = z as f64 * frequency / self.depth as f64;
-                let h = hisab::calc::perlin_2d(nx, nz);
-                self.heights[z * cols + x] = h as f32;
-            }
-        }
-        self.dirty = true;
+        self.generate(frequency, hisab::calc::perlin_2d);
         tracing::info!(frequency, "terrain generated with Perlin noise");
     }
 
-    /// Get the height at a specific grid position.
+    /// Fill the heightmap from a noise function; results that are not finite become 0.
+    fn generate(&mut self, frequency: f64, noise: impl Fn(f64, f64) -> f64) {
+        let cols = self.width as usize + 1;
+        let scale_x = frequency / f64::from(self.width.max(1));
+        let scale_z = frequency / f64::from(self.depth.max(1));
+        for (i, height) in self.heights.iter_mut().enumerate() {
+            let x = (i % cols) as f64 * scale_x + NOISE_OFFSET.0;
+            let z = (i / cols) as f64 * scale_z + NOISE_OFFSET.1;
+            let h = noise(x, z) as f32;
+            *height = if h.is_finite() { h } else { 0.0 };
+        }
+        self.dirty = true;
+    }
+
+    /// Get the height at a specific grid position, 0 outside of the grid.
     #[must_use]
     pub fn height_at(&self, x: u32, z: u32) -> f32 {
-        let cols = self.width + 1;
-        let idx = (z * cols + x) as usize;
-        self.heights.get(idx).copied().unwrap_or(0.0)
+        self.index(x, z).map_or(0.0, |idx| self.heights[idx])
     }
 
     /// Min and max heights in the current heightmap.
@@ -329,8 +347,8 @@ pub fn terrain_panel(ui: &mut egui::Ui, editor: &mut TerrainEditor) {
 
     let (h_min, h_max) = editor.height_range();
     let h_range = (h_max - h_min).max(0.001);
-    let cols = editor.width + 1;
-    let rows = editor.depth + 1;
+    let cols = editor.width.saturating_add(1);
+    let rows = editor.depth.saturating_add(1);
     let cell_w = rect.width() / cols as f32;
     let cell_h = rect.height() / rows as f32;
 
@@ -494,6 +512,93 @@ mod tests {
         let edge = e.heights[(5 * 11 + 7) as usize];
         // Center should be raised more than edge
         assert!(center > edge);
+    }
+
+    #[test]
+    fn unusable_brush_settings_change_nothing() {
+        let mut e = TerrainEditor::new(10, 10);
+        for (cx, radius, strength) in [
+            (5.0, 0.0, 0.5),
+            (5.0, -1.0, 0.5),
+            (5.0, f32::NAN, 0.5),
+            (5.0, 3.0, f32::INFINITY),
+            (f32::NAN, 3.0, 0.5),
+            (f32::INFINITY, 3.0, 0.5),
+        ] {
+            e.brush_radius = radius;
+            e.brush_strength = strength;
+            e.apply_brush(cx, 5.0);
+        }
+        e.brush_radius = 3.0;
+        e.brush_strength = 0.5;
+        e.apply_brush(-100.0, 5.0); // off the grid
+        e.brush = BrushTool::Paint;
+        e.apply_brush(5.0, 5.0);
+        assert!(e.heights.iter().all(|&h| h == 0.0));
+        assert!(!e.dirty);
+    }
+
+    #[test]
+    fn smoothing_is_symmetric() {
+        let mut e = TerrainEditor::new(10, 10);
+        e.heights[5 * 11 + 5] = 10.0;
+        e.brush = BrushTool::Smooth;
+        e.brush_strength = 1.0;
+        e.brush_radius = 3.0;
+        e.apply_brush(5.0, 5.0);
+        assert!(e.height_at(4, 4) > 0.0);
+        for (x, z) in [(6, 6), (4, 6), (6, 4)] {
+            assert_eq!(e.height_at(4, 4), e.height_at(x, z));
+        }
+    }
+
+    #[test]
+    fn oversized_and_mismatched_grids_are_safe() {
+        let mut e = TerrainEditor::new(u32::MAX, 0);
+        assert_eq!((e.width, e.depth), (MAX_TERRAIN_CELLS, 0));
+        assert_eq!(e.heights.len(), MAX_TERRAIN_CELLS as usize + 1);
+        e.generate_perlin(4.0);
+        assert!(e.heights.iter().all(|h| h.is_finite()));
+
+        // The dimensions are public and can get out of step with the heights.
+        let mut e = TerrainEditor::new(4, 4);
+        e.width = u32::MAX;
+        e.depth = u32::MAX;
+        e.brush = BrushTool::Smooth;
+        e.apply_brush(1.0, 1.0);
+        e.generate_fbm(4.0, 2, 2.0, 0.5);
+        assert_eq!(e.height_at(u32::MAX, u32::MAX), 0.0);
+    }
+
+    #[test]
+    fn height_at_does_not_wrap_into_the_next_row() {
+        let mut e = TerrainEditor::new(10, 10);
+        e.heights[11] = 7.5; // (0, 1)
+        assert_eq!(e.height_at(0, 1), 7.5);
+        assert_eq!(e.height_at(11, 0), 0.0);
+    }
+
+    #[test]
+    fn noise_at_the_grid_frequency_is_not_flat() {
+        let mut e = TerrainEditor::new(64, 64);
+        e.generate_perlin(64.0);
+        let (min, max) = e.height_range();
+        assert!(max - min > 0.1, "{min}..{max}");
+    }
+
+    #[test]
+    fn extreme_noise_settings_stay_finite() {
+        let mut e = TerrainEditor::new(8, 8);
+        for (frequency, octaves, lacunarity, gain) in [
+            (4.0, 0, 2.0, 0.5),
+            (4.0, usize::MAX, 2.0, 0.5),
+            (4.0, 2, 2.0, -1.0),
+            (f64::NAN, 4, 2.0, 0.5),
+            (4.0, 4, f64::INFINITY, 0.5),
+        ] {
+            e.generate_fbm(frequency, octaves, lacunarity, gain);
+            assert!(e.heights.iter().all(|h| h.is_finite()));
+        }
     }
 
     #[test]

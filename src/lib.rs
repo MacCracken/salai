@@ -1,7 +1,7 @@
 //! Salai — game editor for the Kiran engine
 //!
-//! Visual editor for creating and editing game scenes, inspecting entities,
-//! and live-previewing gameplay. Built with egui + kiran + soorat.
+//! Visual editor for creating and editing game scenes and inspecting entities.
+//! Built with egui + kiran + soorat.
 //!
 //! Editor primitives (expression eval, hardware detection, undo/redo, hierarchy,
 //! inspector) are provided by [`muharrir`]. Salai adds game-specific modules

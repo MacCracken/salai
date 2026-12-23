@@ -7,6 +7,10 @@ set -euo pipefail
 # Usage:
 #   ./scripts/bench-history.sh              # defaults to bench-history.csv
 #   ./scripts/bench-history.sh results.csv  # custom output file
+#   ./scripts/bench-history.sh bench-history.csv --measurement-time 2
+#                                           # further arguments go to criterion
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 HISTORY_FILE="${1:-bench-history.csv}"
 BENCHMARKS_MD="benchmarks.md"
@@ -14,9 +18,10 @@ TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
 BRANCH=$(git branch --show-current 2>/dev/null || echo "unknown")
 
-# Create header if file doesn't exist
-if [ ! -f "$HISTORY_FILE" ]; then
-    echo "timestamp,commit,branch,benchmark,estimate_ns" > "$HISTORY_FILE"
+# Results of modified code must not be recorded under the unmodified commit.
+# Only what goes into the benchmarks counts: this script changes tracked files too.
+if [ -n "$(git status --porcelain -- src benches Cargo.toml Cargo.lock 2>/dev/null)" ]; then
+    COMMIT="${COMMIT}-dirty"
 fi
 
 echo "╔══════════════════════════════════════════╗"
@@ -28,12 +33,23 @@ echo "║  date:   $TIMESTAMP   ║"
 echo "╚══════════════════════════════════════════╝"
 echo ""
 
-# Run benchmarks and capture output, stripping ANSI escape codes
-BENCH_OUTPUT=$(cargo bench --bench editor_benchmarks 2>&1 | sed 's/\x1b\[[0-9;]*m//g')
-
-# Show full output
-echo "$BENCH_OUTPUT"
+# Run benchmarks, showing the output (build errors included) while capturing it
+# without ANSI escape codes
+BENCH_LOG=$(mktemp)
+trap 'rm -f "$BENCH_LOG"' EXIT
+cargo bench --bench editor_benchmarks -- "${@:2}" 2>&1 | tee "$BENCH_LOG"
+BENCH_OUTPUT=$(sed 's/\x1b\[[0-9;]*m//g' "$BENCH_LOG")
 echo ""
+
+if ! grep -q 'time:.*\[' <<< "$BENCH_OUTPUT"; then
+    echo "error: no benchmark results found, nothing recorded" >&2
+    exit 1
+fi
+
+# Create header if file doesn't exist
+if [ ! -f "$HISTORY_FILE" ]; then
+    echo "timestamp,commit,branch,benchmark,estimate_ns" > "$HISTORY_FILE"
+fi
 
 # Collect results for CSV and markdown
 declare -a BENCH_NAMES=()

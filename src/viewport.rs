@@ -20,7 +20,9 @@ pub struct ViewportState {
     pub orbit: OrbitController,
     pub gizmo_mode: GizmoMode,
     pub show_grid: bool,
+    /// Reserved for a physics debug overlay, which does not exist yet.
     pub show_debug_shapes: bool,
+    /// Size of a grid cell in world units.
     pub grid_size: f32,
 }
 
@@ -42,9 +44,9 @@ impl Default for ViewportState {
 }
 
 impl ViewportState {
-    /// Rotate the viewport camera by mouse delta.
+    /// Rotate the viewport camera by mouse delta; the scene follows the pointer.
     pub fn rotate(&mut self, dx: f32, dy: f32) {
-        self.orbit.rotate(dx * 0.01, dy * 0.01);
+        self.orbit.rotate(-dx * 0.01, dy * 0.01);
         self.orbit.apply(&mut self.camera);
     }
 
@@ -136,30 +138,6 @@ mod tests {
         assert!(vp.orbit.yaw.is_finite());
         assert!(vp.orbit.pitch.is_finite());
         assert!(vp.camera.position.x.is_finite());
-    }
-
-    #[test]
-    fn viewport_grid_toggle() {
-        let mut vp = ViewportState::default();
-        assert!(vp.show_grid);
-        vp.show_grid = false;
-        assert!(!vp.show_grid);
-    }
-
-    #[test]
-    fn viewport_debug_shapes_toggle() {
-        let mut vp = ViewportState::default();
-        assert!(vp.show_debug_shapes);
-        vp.show_debug_shapes = false;
-        assert!(!vp.show_debug_shapes);
-    }
-
-    #[test]
-    fn viewport_grid_size() {
-        let mut vp = ViewportState::default();
-        assert_eq!(vp.grid_size, 1.0);
-        vp.grid_size = 0.5;
-        assert_eq!(vp.grid_size, 0.5);
     }
 
     #[test]

@@ -1,125 +1,79 @@
-//! Editor menu bar — File, Edit, View menus.
+//! Editor menu bar — File, Scene, Edit, View menus.
 
-use crate::editor::EditorApp;
+use super::{AppCommand, BottomPanel};
+use crate::editor::EditorState;
+use egui::containers::menu::MenuConfig;
 use muharrir::History;
 
-/// Extra panel visibility flags not stored in EditorState.
-pub struct PanelFlags<'a> {
-    pub show_console: &'a mut bool,
-    pub show_profiler: &'a mut bool,
-    pub show_assets: &'a mut bool,
-}
-
-/// Render the menu bar.
-pub fn menu_bar(
+/// Render the menu bar. Chosen commands are pushed onto `commands`.
+pub(super) fn menu_bar(
     ui: &mut egui::Ui,
-    editor: &mut EditorApp,
-    history: &mut History,
-    panels: PanelFlags<'_>,
+    state: &mut EditorState,
+    history: &History,
+    show_grid: &mut bool,
+    bottom: &mut BottomPanel,
+    commands: &mut Vec<AppCommand>,
 ) {
-    let state = &mut editor.state;
-    egui::menu::bar(ui, |ui| {
+    let mut item = |ui: &mut egui::Ui, enabled: bool, label: &str, command: AppCommand| {
+        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+            commands.push(command);
+            ui.close();
+        }
+    };
+
+    // Commands close their menu themselves; the View menu stays open so that
+    // several panels can be toggled at once.
+    let config = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    egui::MenuBar::new().config(config).ui(ui, |ui| {
         // File menu
         ui.menu_button("File", |ui| {
-            if ui.button("Open Scene...  Ctrl+O").clicked() {
-                tracing::info!("open scene — use Ctrl+O");
-                ui.close_menu();
-            }
-            if ui.button("Save Scene").clicked() {
-                if let Some(path) = &state.scene_path {
-                    let scene = crate::scene_edit::extract_scene(
-                        &editor.world,
-                        &editor.tracked_entities,
-                        &path.clone(),
-                    );
-                    if let Err(e) = crate::scene_edit::save_scene(&scene, path) {
-                        tracing::error!(error = %e, "failed to save scene");
-                    }
-                } else {
-                    tracing::warn!("no scene path set — use Save As");
-                }
-                ui.close_menu();
-            }
-            if ui.button("Save Scene As...").clicked() {
-                // Handled by Ctrl+S shortcut when no path set; TODO: wire console
-                tracing::info!("save scene as — use Ctrl+S");
-                ui.close_menu();
-            }
+            item(ui, true, "Open Scene...", AppCommand::OpenScene);
+            item(ui, true, "Save Scene", AppCommand::SaveScene);
+            item(ui, true, "Save Scene As...", AppCommand::SaveSceneAs);
             ui.separator();
-            if ui.button("Quit").clicked() {
-                tracing::info!("quit requested");
-                ui.close_menu();
-            }
+            item(ui, true, "Quit", AppCommand::Quit);
         });
 
         // Scene menu
         ui.menu_button("Scene", |ui| {
-            let has_selection = state.selected().is_some();
-            if ui
-                .add_enabled(
-                    has_selection,
-                    egui::Button::new("Create Prefab from Selection"),
-                )
-                .clicked()
-            {
-                if let Some(entity) = state.selected() {
-                    let name = editor
-                        .world
-                        .get_component::<kiran::scene::Name>(entity)
-                        .map(|n| n.0.clone())
-                        .unwrap_or_else(|| format!("Prefab_{}", entity.index()));
-                    let prefab = crate::scene_edit::extract_prefab(&editor.world, entity, &name);
-                    if let Ok(toml_str) = toml::to_string_pretty(&prefab) {
-                        tracing::info!(name = %name, "prefab created:\n{}", toml_str);
-                    }
-                }
-                ui.close_menu();
-            }
+            item(
+                ui,
+                state.selected().is_some(),
+                "Create Prefab from Selection",
+                AppCommand::CreatePrefab,
+            );
         });
 
         // Edit menu
         ui.menu_button("Edit", |ui| {
-            if ui
-                .add_enabled(history.can_undo(), egui::Button::new("Undo"))
-                .clicked()
-            {
-                if let Some(entry) = history.undo() {
-                    tracing::info!(action = entry.action(), "undo");
-                }
-                ui.close_menu();
-            }
-            if ui
-                .add_enabled(history.can_redo(), egui::Button::new("Redo"))
-                .clicked()
-            {
-                if let Some(entry) = history.redo() {
-                    tracing::info!(action = entry.action(), "redo");
-                }
-                ui.close_menu();
-            }
+            item(ui, history.can_undo(), "Undo", AppCommand::Undo);
+            item(ui, history.can_redo(), "Redo", AppCommand::Redo);
+            ui.separator();
+            item(
+                ui,
+                state.selected().is_some(),
+                "Delete",
+                AppCommand::DeleteSelection,
+            );
         });
 
         // View menu
         ui.menu_button("View", |ui| {
-            if ui
-                .checkbox(&mut state.show_inspector, "Inspector")
-                .changed()
-            {
-                tracing::debug!(show = state.show_inspector, "inspector toggled");
-            }
-            if ui
-                .checkbox(&mut state.show_hierarchy, "Hierarchy")
-                .changed()
-            {
-                tracing::debug!(show = state.show_hierarchy, "hierarchy toggled");
-            }
-            if ui.checkbox(&mut state.show_viewport, "Viewport").changed() {
-                tracing::debug!(show = state.show_viewport, "viewport toggled");
-            }
+            ui.checkbox(&mut state.show_inspector, "Inspector");
+            ui.checkbox(&mut state.show_hierarchy, "Hierarchy");
+            ui.checkbox(&mut state.show_viewport, "Viewport");
+            ui.checkbox(show_grid, "Grid");
             ui.separator();
-            ui.checkbox(panels.show_console, "Console");
-            ui.checkbox(panels.show_profiler, "Profiler");
-            ui.checkbox(panels.show_assets, "Assets");
+            for (panel, label) in [
+                (BottomPanel::Console, "Console"),
+                (BottomPanel::Profiler, "Profiler"),
+                (BottomPanel::Assets, "Assets"),
+            ] {
+                let mut shown = *bottom == panel;
+                if ui.checkbox(&mut shown, label).changed() {
+                    *bottom = if shown { panel } else { BottomPanel::None };
+                }
+            }
         });
     });
 }

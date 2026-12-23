@@ -1,4 +1,5 @@
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
+use std::hint::black_box;
 
 use salai::editor::{EditorApp, EditorState, PlayState};
 use salai::expr::{eval_f64, eval_or, eval_or_parse};
@@ -579,12 +580,97 @@ fn bench_scene_to_toml(c: &mut Criterion) {
     });
 }
 
+fn bench_scene_delete_undo(c: &mut Criterion) {
+    let mut app = EditorApp::new();
+    let mut history = History::new();
+    let mut entities = Vec::new();
+    for i in 0..100 {
+        let e = app.spawn_entity();
+        app.world
+            .insert_component(e, kiran::scene::Name(format!("E{i}")))
+            .unwrap();
+        entities.push(e);
+    }
+
+    c.bench_function("scene_delete_undo_100_entities", |b| {
+        b.iter(|| {
+            let doomed = app.entities().to_vec();
+            salai::scene_edit::delete_entities(&mut app, &doomed, &mut history).unwrap();
+            salai::scene_edit::undo(&mut app, &mut history).unwrap();
+            assert_eq!(app.entity_count(), entities.len());
+        });
+    });
+}
+
+fn bench_scene_save_load(c: &mut Criterion) {
+    let path = std::env::temp_dir().join(format!("salai-bench-{}.toml", std::process::id()));
+    let path = path.to_str().unwrap();
+    let mut app = EditorApp::new();
+    for i in 0..100 {
+        let e = app.spawn_entity();
+        app.world
+            .insert_component(e, kiran::scene::Name(format!("E{i}")))
+            .unwrap();
+    }
+
+    c.bench_function("scene_save_load_100_entities", |b| {
+        b.iter(|| {
+            app.save_scene(path).unwrap();
+            app.load_scene(path).unwrap();
+            assert_eq!(app.entity_count(), 100);
+        });
+    });
+    let _ = std::fs::remove_file(path); // not written if the benchmark is filtered out
+}
+
 criterion_group!(
     scene_benches,
     bench_scene_add_entity,
     bench_scene_extract_50,
     bench_scene_to_toml,
+    bench_scene_delete_undo,
+    bench_scene_save_load,
 );
+
+// ---------------------------------------------------------------------------
+// UI benchmarks
+// ---------------------------------------------------------------------------
+
+/// Layout of a whole editor frame, without the GPU work.
+fn bench_ui_frame(c: &mut Criterion) {
+    let mut app = salai::SalaiApp::new(None);
+    for i in 0..2000 {
+        let e = app.editor.spawn_entity();
+        app.editor
+            .world
+            .insert_component(e, kiran::scene::Name(format!("Entity {i}")))
+            .unwrap();
+    }
+    let ctx = egui::Context::default();
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut time = 0.0;
+
+    c.bench_function("ui_frame_2000_entities", |b| {
+        b.iter(|| {
+            time += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 720.0),
+                )),
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                eframe::App::ui(&mut app, ui, &mut frame);
+            });
+            output.textures_delta.clear(); // nothing is rendered
+            black_box(output);
+        });
+    });
+}
+
+criterion_group!(ui_benches, bench_ui_frame);
 
 criterion_main!(
     editor_benches,
@@ -598,4 +684,5 @@ criterion_main!(
     texture_benches,
     audio_benches,
     scene_benches,
+    ui_benches,
 );

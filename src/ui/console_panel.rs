@@ -1,4 +1,7 @@
-//! Console/log panel — displays captured tracing events with severity filtering.
+//! Console/log panel — displays the editor's own messages with severity filtering.
+//!
+//! Holds what the editor reports with [`Console::log`]. Events of the `tracing`
+//! crate go to the terminal, not here.
 
 use std::collections::VecDeque;
 
@@ -68,11 +71,11 @@ impl Default for Console {
 }
 
 impl Console {
-    /// Create a console with the given capacity.
+    /// Create a console that keeps the latest `max_entries` messages.
     #[must_use]
     pub fn new(max_entries: usize) -> Self {
         Self {
-            entries: VecDeque::with_capacity(max_entries),
+            entries: VecDeque::with_capacity(max_entries.min(1024)),
             max_entries,
             min_level: LogLevel::Info,
             auto_scroll: true,
@@ -82,6 +85,9 @@ impl Console {
 
     /// Push a log entry. Evicts oldest if at capacity.
     pub fn log(&mut self, level: LogLevel, source: impl Into<String>, message: impl Into<String>) {
+        if self.max_entries == 0 {
+            return;
+        }
         if self.entries.len() >= self.max_entries {
             self.entries.pop_front();
         }
@@ -178,9 +184,26 @@ pub fn console_panel(ui: &mut egui::Ui, console: &mut Console) {
 
     // Log entries
     let filtered = console.filtered_entries();
-    let scroll = egui::ScrollArea::vertical().stick_to_bottom(console.auto_scroll);
+    let scroll = egui::ScrollArea::vertical()
+        .id_salt("console")
+        .auto_shrink(false)
+        .stick_to_bottom(console.auto_scroll);
     scroll.show(ui, |ui| {
+        let line_height = ui.text_style_height(&egui::TextStyle::Body);
+        let min_height = ui.spacing().interact_size.y;
         for entry in &filtered {
+            // Only reserve space for messages that are scrolled out of view.
+            let lines = entry.message.split('\n').count();
+            let height = (lines as f32 * line_height).max(min_height);
+            let top = ui.cursor().top();
+            if !ui
+                .clip_rect()
+                .y_range()
+                .intersects(egui::Rangef::new(top, top + height))
+            {
+                ui.allocate_space(egui::vec2(0.0, height));
+                continue;
+            }
             ui.horizontal(|ui| {
                 ui.colored_label(entry.level.color(), entry.level.label());
                 ui.label(
@@ -226,6 +249,17 @@ mod tests {
         // Oldest entry evicted
         let entries: Vec<_> = c.entries.iter().map(|e| e.source.as_str()).collect();
         assert_eq!(entries, vec!["b", "c", "d"]);
+    }
+
+    #[test]
+    fn console_capacity_limits() {
+        let mut disabled = Console::new(0);
+        disabled.error("a", "1");
+        assert!(disabled.is_empty());
+
+        let mut unlimited = Console::new(usize::MAX);
+        unlimited.info("a", "1");
+        assert_eq!(unlimited.len(), 1);
     }
 
     #[test]

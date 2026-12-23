@@ -1,4 +1,7 @@
-//! Performance profiler panel — frame times, entity stats, memory estimates.
+//! Performance profiler panel — frame times and entity stats.
+//!
+//! egui only repaints when something changes, so the time between frames says
+//! little about performance. The editor records what each frame costs instead.
 
 use std::collections::VecDeque;
 
@@ -19,11 +22,11 @@ impl Default for Profiler {
 }
 
 impl Profiler {
-    /// Create a profiler with the given frame history depth.
+    /// Create a profiler that keeps the latest `max_history` frame times.
     #[must_use]
     pub fn new(max_history: usize) -> Self {
         Self {
-            frame_times: VecDeque::with_capacity(max_history),
+            frame_times: VecDeque::with_capacity(max_history.min(1024)),
             max_history,
             frame_count: 0,
         }
@@ -31,11 +34,14 @@ impl Profiler {
 
     /// Record a frame time (in seconds).
     pub fn record_frame(&mut self, dt: f64) {
+        self.frame_count += 1;
+        if self.max_history == 0 {
+            return;
+        }
         if self.frame_times.len() >= self.max_history {
             self.frame_times.pop_front();
         }
         self.frame_times.push_back(dt);
-        self.frame_count += 1;
     }
 
     /// Average frame time over the history window.
@@ -47,7 +53,7 @@ impl Profiler {
         self.frame_times.iter().sum::<f64>() / self.frame_times.len() as f64
     }
 
-    /// Estimated FPS from average frame time.
+    /// Frame rate that the average frame time allows.
     #[must_use]
     pub fn fps(&self) -> f64 {
         let avg = self.avg_frame_time();
@@ -107,7 +113,7 @@ pub fn profiler_panel(
         } else {
             egui::Color32::from_rgb(220, 80, 80)
         };
-        ui.colored_label(color, format!("{fps:.0} FPS"));
+        ui.colored_label(color, format!("up to {fps:.0} FPS"));
         ui.separator();
         ui.label(format!("avg: {:.1} ms", profiler.avg_frame_time() * 1000.0));
         ui.label(format!("max: {:.1} ms", profiler.max_frame_time() * 1000.0));
@@ -207,6 +213,18 @@ mod tests {
         p.record_frame(0.040);
         assert_eq!(p.frame_times().len(), 3);
         assert_eq!(*p.frame_times().front().unwrap(), 0.020);
+    }
+
+    #[test]
+    fn profiler_capacity_limits() {
+        let mut disabled = Profiler::new(0);
+        disabled.record_frame(0.010);
+        assert!(disabled.frame_times().is_empty());
+        assert_eq!(disabled.frame_count, 1);
+
+        let mut unlimited = Profiler::new(usize::MAX);
+        unlimited.record_frame(0.010);
+        assert_eq!(unlimited.frame_times().len(), 1);
     }
 
     #[test]

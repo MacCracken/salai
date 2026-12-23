@@ -1,7 +1,7 @@
 //! NPC personality and emotion editing for the inspector.
 //!
 //! Wraps [`bhava`] types to provide editor-friendly personality authoring:
-//! trait profiles with 15 dimensions, mood vectors, and preset templates.
+//! trait profiles with 15 dimensions and mood vectors.
 
 use bhava::mood::MoodVector;
 use bhava::traits::{PersonalityProfile, TraitGroup, TraitKind, TraitLevel};
@@ -17,6 +17,7 @@ pub struct NpcPersonality {
 
 impl NpcPersonality {
     /// Create a new NPC personality with the given name.
+    #[must_use]
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             profile: PersonalityProfile::new(name),
@@ -67,7 +68,7 @@ impl NpcPersonality {
     pub fn blend(&self, other: &NpcPersonality, t: f32) -> NpcPersonality {
         NpcPersonality {
             profile: self.profile.blend(&other.profile, t),
-            mood: MoodVector::neutral(),
+            mood: self.mood.blend(&other.mood, t),
         }
     }
 
@@ -91,7 +92,7 @@ pub struct PersonalitySummary {
     pub name: String,
     /// Number of non-balanced traits.
     pub trait_count: usize,
-    /// The trait group with the strongest average.
+    /// The trait group with the strongest average, "None" if all are neutral.
     pub dominant_group: String,
     /// Human-readable mood label.
     pub mood_label: String,
@@ -108,15 +109,10 @@ fn dominant_group(profile: &PersonalityProfile) -> String {
 
     groups
         .iter()
-        .max_by(|a, b| {
-            profile
-                .group_average(a.0)
-                .abs()
-                .partial_cmp(&profile.group_average(b.0).abs())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .map(|&(_, name)| name.to_string())
-        .unwrap_or_else(|| "None".into())
+        .map(|&(group, name)| (profile.group_average(group).abs(), name))
+        .filter(|&(average, _)| average > 0.0)
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map_or_else(|| "None".into(), |(_, name)| name.to_string())
 }
 
 /// Map a mood vector to a human-readable label.
@@ -126,10 +122,14 @@ fn mood_label(mood: &MoodVector) -> String {
         (-mood.joy, "Sad"),
         (mood.arousal, "Excited"),
         (-mood.arousal, "Calm"),
+        (mood.dominance, "Dominant"),
+        (-mood.dominance, "Submissive"),
         (mood.trust, "Trusting"),
         (-mood.trust, "Guarded"),
         (mood.interest, "Curious"),
+        (-mood.interest, "Bored"),
         (mood.frustration, "Frustrated"),
+        (-mood.frustration, "Content"),
     ];
 
     dominant
@@ -265,6 +265,7 @@ mod tests {
         assert_eq!(summary.name, "Villager");
         assert_eq!(summary.trait_count, 0);
         assert_eq!(summary.mood_label, "Neutral");
+        assert_eq!(summary.dominant_group, "None");
     }
 
     #[test]
@@ -305,13 +306,36 @@ mod tests {
     }
 
     #[test]
-    fn all_traits_count() {
-        assert_eq!(ALL_TRAITS.len(), 15);
+    fn mood_label_covers_every_direction() {
+        let set: [fn(&mut MoodVector) -> &mut f32; 6] = [
+            |m| &mut m.joy,
+            |m| &mut m.arousal,
+            |m| &mut m.dominance,
+            |m| &mut m.trust,
+            |m| &mut m.interest,
+            |m| &mut m.frustration,
+        ];
+        let mut labels = std::collections::HashSet::new();
+        for field in set {
+            for value in [1.0, -1.0] {
+                let mut mood = MoodVector::neutral();
+                *field(&mut mood) = value;
+                labels.insert(mood_label(&mood));
+            }
+        }
+        assert!(!labels.contains("Neutral"));
+        assert_eq!(labels.len(), 12);
     }
 
     #[test]
-    fn all_levels_count() {
-        assert_eq!(ALL_LEVELS.len(), 5);
+    fn blend_keeps_the_mood() {
+        let mut a = NpcPersonality::new("A");
+        let mut b = NpcPersonality::new("B");
+        a.mood.joy = 0.8;
+        b.mood.joy = -0.4;
+        assert!((a.blend(&b, 0.0).mood.joy - 0.8).abs() < 1e-6);
+        assert!((a.blend(&b, 0.5).mood.joy - 0.2).abs() < 1e-6);
+        assert!((a.blend(&b, 1.0).mood.joy + 0.4).abs() < 1e-6);
     }
 
     #[test]

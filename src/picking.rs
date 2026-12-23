@@ -58,6 +58,10 @@ pub fn pick_entity(
         let Ok(sphere) = Sphere::new(pos.0, query.pick_radius) else {
             continue;
         };
+        // From inside the sphere every ray hits it, whatever was clicked.
+        if sphere.contains_point(ray.origin) {
+            continue;
+        }
 
         if let Some(t) = ray_sphere(&ray, &sphere)
             && closest.as_ref().is_none_or(|c| t < c.distance)
@@ -237,21 +241,44 @@ mod tests {
         );
     }
 
+    /// A camera 5 units in front of the origin, looking at it.
+    fn front_query() -> PickQuery {
+        let cam = Vec3::new(0.0, 0.0, 5.0);
+        let vp = Mat4::perspective_rh(std::f32::consts::FRAC_PI_4, 16.0 / 9.0, 0.1, 100.0)
+            * Mat4::look_at_rh(cam, Vec3::ZERO, Vec3::Y);
+        query(cam, vp, 640.0, 360.0, 1.0)
+    }
+
     #[test]
     fn pick_entity_skips_dead() {
         let mut world = kiran::World::new();
         let e = world.spawn();
         world.insert_component(e, Position(Vec3::ZERO)).unwrap();
-        world.despawn(e).unwrap();
+        assert!(pick_entity(&world, &[e], &front_query()).is_some());
 
-        assert!(
-            pick_entity(
-                &world,
-                &[e],
-                &query(Vec3::new(0.0, 0.0, 5.0), Mat4::IDENTITY, 50.0, 50.0, 1.0),
-            )
-            .is_none()
-        );
+        // The new entity takes over the slot, so the old handle finds a position.
+        world.despawn(e).unwrap();
+        let reused = world.spawn();
+        assert_eq!(reused.index(), e.index());
+        world
+            .insert_component(reused, Position(Vec3::ZERO))
+            .unwrap();
+        assert!(pick_entity(&world, &[e], &front_query()).is_none());
+    }
+
+    #[test]
+    fn pick_entity_ignores_what_surrounds_the_camera() {
+        let mut world = kiran::World::new();
+        let around_camera = world.spawn();
+        let target = world.spawn();
+        world
+            .insert_component(around_camera, Position(Vec3::new(0.0, 0.5, 5.2)))
+            .unwrap();
+        world
+            .insert_component(target, Position(Vec3::ZERO))
+            .unwrap();
+        let hit = pick_entity(&world, &[around_camera, target], &front_query()).unwrap();
+        assert_eq!(hit.entity, target);
     }
 
     #[test]

@@ -18,7 +18,9 @@ pub struct AudioInfo {
     pub peak: f32,
     /// RMS level.
     pub rms: f32,
-    /// Loudness in LUFS (if computed).
+    /// Approximate loudness in LUFS, see [`inspect_audio_with_loudness`].
+    ///
+    /// `None` if it was not computed, or the audio is silent.
     pub loudness_lufs: Option<f32>,
 }
 
@@ -35,40 +37,47 @@ pub fn inspect_audio(buf: &AudioBuffer) -> AudioInfo {
     }
 }
 
-/// Inspect an audio buffer with loudness measurement (slower, EBU R128).
+/// Inspect an audio buffer with an approximate loudness measurement (slower).
+///
+/// The loudness is the level of the whole buffer. Unlike an EBU R128
+/// measurement it has no frequency weighting and does not leave out silence, so
+/// use it to compare similar sounds rather than to meet a loudness target.
 #[must_use]
 pub fn inspect_audio_with_loudness(buf: &AudioBuffer) -> AudioInfo {
     let lufs = dhvani::analysis::loudness_lufs(buf);
     AudioInfo {
-        duration_secs: buf.duration_secs(),
-        channels: buf.channels(),
-        sample_rate: buf.sample_rate(),
-        peak: buf.peak(),
-        rms: buf.rms(),
-        loudness_lufs: Some(lufs),
+        loudness_lufs: lufs.is_finite().then_some(lufs),
+        ..inspect_audio(buf)
     }
 }
 
 /// Generate waveform visualization data for an audio buffer.
 ///
-/// Returns (min, max) pairs per channel at the specified resolution.
-#[must_use]
+/// Returns (min, max) pairs per channel. Each pair covers a whole number of
+/// samples, so the real resolution is `rate / ceil(rate / peaks_per_second)` for
+/// a sample rate `rate`: slightly lower than requested unless it divides evenly.
 pub fn waveform(buf: &AudioBuffer, peaks_per_second: u32) -> dhvani::analysis::WaveformData {
     dhvani::analysis::compute_waveform(buf, peaks_per_second)
 }
 
-/// Format duration as MM:SS.mmm.
+/// Format duration as M:SS.mmm, or a placeholder if it is negative or not finite.
 #[must_use]
 pub fn format_duration(secs: f64) -> String {
-    let mins = (secs / 60.0) as u32;
-    let remaining = secs - (mins as f64 * 60.0);
-    format!("{mins}:{remaining:06.3}")
+    if !secs.is_finite() || secs < 0.0 {
+        return "-:--.---".into();
+    }
+    // Rounded before splitting, so that 59.9996 s becomes 1:00.000.
+    let ms = (secs * 1000.0).round() as u64;
+    format!("{}:{:02}.{:03}", ms / 60_000, ms / 1000 % 60, ms % 1000)
 }
 
 /// Format a peak/RMS value as dB.
 #[must_use]
 #[inline]
 pub fn amplitude_to_db_str(amp: f32) -> String {
+    if amp.is_nan() {
+        return "-- dB".into();
+    }
     if amp <= 0.0 {
         return "-inf dB".into();
     }
@@ -85,8 +94,20 @@ pub fn buffer_from_samples(
     AudioBuffer::from_interleaved(samples, channels, sample_rate)
 }
 
+/// Peaks below this (-120 dB) count as silence.
+const SILENCE_PEAK: f32 = 1e-6;
+
 /// Normalize an audio buffer to a target peak.
+///
+/// Does nothing if the buffer is silent, or the target is negative, or either of
+/// them is not finite.
 pub fn normalize(buf: &mut AudioBuffer, target_peak: f32) {
+    let peak = buf.peak();
+    let usable = peak.is_finite() && peak >= SILENCE_PEAK;
+    if !usable || !target_peak.is_finite() || target_peak < 0.0 {
+        tracing::debug!(target_peak, peak, "buffer not normalized");
+        return;
+    }
     dhvani::dsp::normalize(buf, target_peak);
 }
 
@@ -125,7 +146,12 @@ mod tests {
     fn inspect_with_loudness() {
         let buf = sine_buffer(440.0, 0.5, 44100);
         let info = inspect_audio_with_loudness(&buf);
-        assert!(info.loudness_lufs.is_some());
+        // Full-scale sine: a mean square of 1/2 is -3.01 dB, minus the 0.691 offset.
+        let lufs = info.loudness_lufs.unwrap();
+        assert!((lufs + 3.70).abs() < 0.05, "{lufs}");
+
+        let silence = inspect_audio_with_loudness(&silence_buffer(44100));
+        assert_eq!(silence.loudness_lufs, None);
     }
 
     #[test]
@@ -153,8 +179,18 @@ mod tests {
     }
 
     #[test]
+    fn format_duration_edge_cases() {
+        assert_eq!(format_duration(59.99952), "1:00.000");
+        assert_eq!(format_duration(119.9999), "2:00.000");
+        for secs in [-65.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(format_duration(secs), "-:--.---");
+        }
+    }
+
+    #[test]
     fn amplitude_to_db_str_zero() {
         assert_eq!(amplitude_to_db_str(0.0), "-inf dB");
+        assert_eq!(amplitude_to_db_str(f32::NAN), "-- dB");
     }
 
     #[test]
@@ -181,8 +217,27 @@ mod tests {
     fn normalize_increases_level() {
         let mut buf = sine_buffer(440.0, 0.1, 44100);
         buf.apply_gain(0.1); // make quiet
-        let peak_before = buf.peak();
+        normalize(&mut buf, 0.5);
+        assert!((buf.peak() - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn normalize_leaves_unusable_input_alone() {
+        // The gain for a denormal peak would be infinite.
+        let mut buf = buffer_from_samples(vec![0.0, 1e-39, 0.0, -1e-39], 1, 44100).unwrap();
         normalize(&mut buf, 1.0);
-        assert!(buf.peak() > peak_before);
+        assert!(buf.peak() < SILENCE_PEAK);
+
+        // One infinite sample would silence all others.
+        let mut buf = buffer_from_samples(vec![0.5, f32::INFINITY], 1, 44100).unwrap();
+        normalize(&mut buf, 1.0);
+        assert_eq!(buf.samples()[0], 0.5);
+
+        let mut buf = sine_buffer(440.0, 0.1, 44100);
+        let peak = buf.peak();
+        for target in [-1.0, f32::NAN, f32::INFINITY] {
+            normalize(&mut buf, target);
+        }
+        assert_eq!(buf.peak(), peak);
     }
 }

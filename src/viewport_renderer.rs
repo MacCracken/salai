@@ -1,10 +1,13 @@
-//! 3D viewport renderer — bridges soorat GPU rendering into egui via wgpu callbacks.
+//! Viewport geometry — world-space lines and markers, and their projection to screen.
 //!
-//! Uses soorat's `draw_into_pass()` APIs to render meshes, debug lines, and gizmos
-//! directly into egui's render pass. Entity positions are visualized as primitive
-//! shapes (cubes/spheres) with a ground-plane grid.
+//! Builds the ground-plane grid, the transform gizmo and one marker per entity.
+//! The viewport panel projects them with [`project_line`] and [`world_to_screen`]
+//! and draws them with egui's painter.
 
-use hisab::{Mat4, Vec3};
+use hisab::{Mat4, Vec3, Vec4};
+
+/// Most grid cells drawn to each side of the origin.
+pub const MAX_GRID_COUNT: i32 = 1000;
 
 /// Entity render data — position + optional color for viewport display.
 #[derive(Debug, Clone)]
@@ -15,9 +18,12 @@ pub struct EntityVisual {
     pub selected: bool,
 }
 
-/// Generate a grid as a LineBatch for the ground plane.
+/// Generate a grid for the ground plane, `count` cells to each side of the origin.
+///
+/// `count` is clamped to `0..=`[`MAX_GRID_COUNT`].
 #[must_use]
 pub fn build_grid_lines(grid_size: f32, count: i32) -> Vec<(Vec3, Vec3, [f32; 4])> {
+    let count = count.clamp(0, MAX_GRID_COUNT);
     let mut lines = Vec::with_capacity((2 * count as usize + 1) * 2);
     let extent = count as f32 * grid_size;
     let grid_color = [0.3, 0.3, 0.3, 0.4];
@@ -139,8 +145,8 @@ pub fn build_gizmo_lines(
 /// Compute camera view-projection matrix from viewport state.
 #[must_use]
 pub fn camera_view_proj(camera: &kiran::render::Camera, aspect: f32) -> Mat4 {
-    let view = Mat4::look_at_rh(camera.position, camera.target, Vec3::Y);
-    let proj = Mat4::perspective_rh(camera.fov_y.to_radians(), aspect, 0.1, 1000.0);
+    let view = Mat4::look_at_rh(camera.position, camera.target, camera.up);
+    let proj = Mat4::perspective_rh(camera.fov_y, aspect, camera.near, camera.far);
     proj * view
 }
 
@@ -173,7 +179,8 @@ pub fn frustum_cull<'a>(
 
 /// Project a world-space point to screen coordinates.
 ///
-/// Returns `(screen_x, screen_y, depth)` or `None` if behind the camera.
+/// Returns `(screen_x, screen_y, depth)`, with depth running from 0 at the near
+/// plane to 1 at the far plane, or `None` for a point outside that range.
 #[must_use]
 #[inline]
 pub fn world_to_screen(
@@ -182,12 +189,47 @@ pub fn world_to_screen(
     viewport_width: f32,
     viewport_height: f32,
 ) -> Option<(f32, f32, f32)> {
-    let (sx, sy, depth) =
-        hisab::transforms::world_to_screen(point, mvp, viewport_width, viewport_height);
-    if !(0.0..=1.0).contains(&depth) {
+    let clip = mvp * point.extend(1.0);
+    // Written so that NaN is rejected as well.
+    if !(clip.w > 0.0 && clip.z >= 0.0 && clip.z <= clip.w) {
         return None;
     }
-    Some((sx, sy, depth))
+    let (x, y) = clip_to_screen(clip, viewport_width, viewport_height);
+    Some((x, y, clip.z / clip.w))
+}
+
+/// Project a world-space line to screen coordinates, cutting it at the near plane.
+///
+/// Returns `None` if the whole line is in front of the near plane.
+#[must_use]
+pub fn project_line(
+    start: Vec3,
+    end: Vec3,
+    mvp: Mat4,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> Option<[(f32, f32); 2]> {
+    let mut a = mvp * start.extend(1.0);
+    let mut b = mvp * end.extend(1.0);
+    if !(a.z >= 0.0 || b.z >= 0.0) {
+        return None;
+    }
+    if a.z < 0.0 {
+        a = a.lerp(b, a.z / (a.z - b.z));
+    } else if b.z < 0.0 {
+        b = b.lerp(a, b.z / (b.z - a.z));
+    }
+    if !(a.w > 0.0 && b.w > 0.0) {
+        return None;
+    }
+    Some([a, b].map(|clip| clip_to_screen(clip, viewport_width, viewport_height)))
+}
+
+fn clip_to_screen(clip: Vec4, viewport_width: f32, viewport_height: f32) -> (f32, f32) {
+    (
+        (clip.x / clip.w + 1.0) * 0.5 * viewport_width,
+        (1.0 - clip.y / clip.w) * 0.5 * viewport_height, // Y is flipped
+    )
 }
 
 /// Build entity visuals from world state.
@@ -232,12 +274,16 @@ mod tests {
     #[test]
     fn grid_lines_axes_colored() {
         let lines = build_grid_lines(1.0, 5);
-        // Center lines (i=0) should have axis colors, not grid color
-        let center_lines: Vec<_> = lines
+        let grid_color = lines[0].2;
+        for (a, b, color) in &lines {
+            let is_axis = (a.x == 0.0 && b.x == 0.0) || (a.z == 0.0 && b.z == 0.0);
+            assert_eq!(is_axis, *color != grid_color, "{a} to {b}");
+        }
+        let axis_colors: std::collections::HashSet<_> = lines
             .iter()
-            .filter(|(a, b, _)| (a.x == 0.0 && b.x == 0.0) || (a.z == 0.0 && b.z == 0.0))
+            .map(|(_, _, color)| color.map(f32::to_bits))
             .collect();
-        assert!(!center_lines.is_empty());
+        assert_eq!(axis_colors.len(), 3, "grid, x axis and z axis");
     }
 
     #[test]
@@ -272,10 +318,14 @@ mod tests {
     }
 
     #[test]
-    fn camera_view_proj_finite() {
+    fn camera_view_proj_matches_the_engine() {
         let camera = kiran::render::Camera::default();
         let vp = camera_view_proj(&camera, 16.0 / 9.0);
-        assert!(vp.x_axis.x.is_finite());
+        let expected = kiran::render::Camera {
+            aspect: 16.0 / 9.0,
+            ..camera
+        };
+        assert!(vp.abs_diff_eq(expected.view_projection(), 1e-6));
     }
 
     #[test]
@@ -360,8 +410,8 @@ mod tests {
         let camera = kiran::render::Camera::default();
         let frustum = camera_frustum(&camera, 16.0 / 9.0);
         let visible = frustum_cull(&visuals, &frustum, 0.5);
-        // Origin entity should be visible, far-away one culled
-        assert!(visible.len() <= visuals.len());
+        let ids: Vec<u64> = visible.iter().map(|v| v.entity_id).collect();
+        assert_eq!(ids, [1]);
     }
 
     #[test]
@@ -374,5 +424,45 @@ mod tests {
         // Origin should project near center
         assert!((sx - 640.0).abs() < 100.0);
         assert!((sy - 360.0).abs() < 100.0);
+    }
+
+    /// Looks from 10 units away along -Z, with the near plane at 1.
+    fn straight_ahead() -> Mat4 {
+        let camera = kiran::render::Camera {
+            position: Vec3::new(0.0, 0.0, 10.0),
+            target: Vec3::ZERO,
+            near: 1.0,
+            far: 100.0,
+            ..Default::default()
+        };
+        camera_view_proj(&camera, 1.0)
+    }
+
+    #[test]
+    fn points_outside_of_the_depth_range_are_not_projected() {
+        let depth = |z| {
+            let point = world_to_screen(Vec3::new(0.0, 0.0, z), straight_ahead(), 100.0, 100.0);
+            point.map(|(_, _, depth)| depth)
+        };
+        assert_eq!(depth(11.0), None, "behind the camera");
+        assert_eq!(depth(9.5), None, "in front of the near plane");
+        assert!(depth(8.99).unwrap() < 0.02);
+        assert!(depth(-89.9).unwrap() > 0.99);
+        assert_eq!(depth(-91.0), None, "beyond the far plane");
+    }
+
+    #[test]
+    fn lines_are_cut_at_the_near_plane() {
+        let project = |a, b| project_line(a, b, straight_ahead(), 100.0, 100.0);
+        let ahead = Vec3::new(1.0, 0.0, 0.0);
+        let behind = Vec3::new(1.0, 0.0, 20.0);
+        assert_eq!(project(behind, Vec3::new(1.0, 0.0, 9.5)), None);
+
+        // The visible part leaves the view on the same side, whichever end is behind.
+        let [start, end] = project(ahead, behind).unwrap();
+        assert!(start.0 > 50.0 && end.0 > start.0, "{start:?} {end:?}");
+        assert!((start.1 - 50.0).abs() < 1e-3 && (end.1 - 50.0).abs() < 1e-3);
+        let [end2, start2] = project(behind, ahead).unwrap();
+        assert!((end2.0 - end.0).abs() < 1e-2 && (start2.0 - start.0).abs() < 1e-3);
     }
 }

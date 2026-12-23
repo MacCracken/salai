@@ -1,10 +1,10 @@
 [package]
 name = "salai"
-version = "0.1.0"
+version = "0.5.0"
 edition = "2024"
-license = "GPL-3.0"
+rust-version = "1.100"
+license = "GPL-3.0-only"
 description = "Salai — game editor for the Kiran engine"
-homepage = "https://github.com/MacCracken/salai"
 repository = "https://github.com/MacCracken/salai"
 readme = "README.md"
 documentation = "https://docs.rs/salai"
@@ -18,31 +18,35 @@ full = []
 
 [dependencies]
 # Engine
-kiran = { path = "../kiran" }
-soorat = { path = "../soorat" }
+kiran = "1.0"
+soorat = "1.2"
 
 # UI
-egui = "0.31"
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu", "persistence"] }
+egui = "0.38"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "clipboard", "wgpu", "persistence", "wayland", "x11"] }
 
 # Ecosystem
-muharrir = { version = "0.23.4", features = ["full"] }
-bhava = "0.23"
-dhvani = "0.22"
-ranga = "0.24"
+muharrir = "0.24"
+bhava = "2.1"
+dhvani = "1.1"
+ranga = "1.0"
 
 # Core
-hisab = "1.1"
+hisab = "1.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rfd = "0.15"
-toml = "0.8"
+rfd = "0.18"
+toml = "1.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 
+# Finds access control lists, which replacing a file would drop. egui already uses it.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+
 [dev-dependencies]
-criterion = { version = "0.5", features = ["html_reports"] }
+criterion = { version = "0.8", features = ["html_reports"] }
 
 [[bench]]
 name = "editor_benchmarks"

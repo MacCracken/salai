@@ -1,8 +1,85 @@
 //! Core editor application state and layout.
 
+use std::io::Read as _;
+
 use kiran::World;
+use kiran::scene::{EntityDef, Material, SceneDefinition};
 use kiran::world::GameClock;
 use serde::{Deserialize, Serialize};
+
+/// Length of one simulation step, in seconds.
+pub(crate) const FIXED_TIMESTEP: f64 = 1.0 / 60.0;
+
+/// Largest scene file kiran accepts.
+const MAX_SCENE_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Most children a single entity may have.
+///
+/// kiran compares every new child with all of its siblings, so loading takes
+/// minutes for the million siblings that fit into the size limit.
+const MAX_CHILDREN: usize = 20_000;
+
+/// Read a scene file, refusing anything that is not a reasonably sized regular file.
+///
+/// The size limit applies while reading: kiran only checks it once the whole
+/// file is in memory, and devices or pipes do not report a size at all.
+fn read_scene_file(path: &str) -> anyhow::Result<String> {
+    // Checked before opening, because opening a pipe blocks until it has a writer.
+    anyhow::ensure!(
+        std::fs::metadata(path)?.is_file(),
+        "{path} is not a regular file"
+    );
+    let mut contents = String::new();
+    std::fs::File::open(path)?
+        .take(MAX_SCENE_BYTES + 1)
+        .read_to_string(&mut contents)?;
+    anyhow::ensure!(
+        contents.len() as u64 <= MAX_SCENE_BYTES,
+        "{path} is larger than {MAX_SCENE_BYTES} bytes"
+    );
+    Ok(contents)
+}
+
+/// Reject what TOML can express but the editor cannot handle: positions, lights
+/// and materials with NaN or infinite numbers, and entities with more than
+/// [`MAX_CHILDREN`] children.
+fn check_scene(scene: &SceneDefinition) -> anyhow::Result<()> {
+    let ok = |position: &[f32; 3], light: Option<f32>, material: Option<&Material>| {
+        position.iter().all(|v| v.is_finite())
+            && light.is_none_or(f32::is_finite)
+            && material.is_none_or(|m| {
+                m.color.iter().all(|v| v.is_finite())
+                    && m.metallic.is_finite()
+                    && m.roughness.is_finite()
+            })
+    };
+    for prefab in &scene.prefabs {
+        anyhow::ensure!(
+            ok(
+                &prefab.position,
+                prefab.light_intensity,
+                prefab.material.as_ref()
+            ),
+            "prefab {:?} contains a number that is not finite",
+            prefab.name
+        );
+    }
+    let mut pending: Vec<&EntityDef> = scene.entities.iter().collect();
+    while let Some(def) = pending.pop() {
+        anyhow::ensure!(
+            ok(&def.position, def.light_intensity, def.material.as_ref()),
+            "entity {:?} contains a number that is not finite",
+            def.name
+        );
+        anyhow::ensure!(
+            def.children.len() <= MAX_CHILDREN,
+            "entity {:?} has more than {MAX_CHILDREN} children",
+            def.name
+        );
+        pending.extend(&def.children);
+    }
+    Ok(())
+}
 
 /// Editor play state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -139,33 +216,77 @@ pub struct EditorApp {
     pub world: World,
     /// Tracked entity list for hierarchy display. Updated on spawn/despawn/load.
     pub(crate) tracked_entities: Vec<kiran::Entity>,
+    /// The file the scene was loaded from. Saving it elsewhere does not change
+    /// this, so it tells whether the hierarchy still shows the same scene.
+    pub(crate) loaded_from: Option<String>,
 }
 
 impl EditorApp {
     #[must_use]
     pub fn new() -> Self {
         let mut world = World::new();
-        world.insert_resource(GameClock::with_timestep(1.0 / 60.0));
+        world.insert_resource(GameClock::with_timestep(FIXED_TIMESTEP));
 
         Self {
             state: EditorState::default(),
             world,
             tracked_entities: Vec::new(),
+            loaded_from: None,
         }
     }
 
-    /// Load a scene file into the editor.
+    /// Load a scene file into the editor, replacing the current scene.
+    ///
+    /// The current scene is untouched if the file cannot be read or parsed.
+    /// Undo history belongs to the scene it was recorded in: callers that keep
+    /// a [`History`](muharrir::History) must start a new one after loading.
     pub fn load_scene(&mut self, path: &str) -> anyhow::Result<()> {
-        let toml_str = std::fs::read_to_string(path)?;
+        let toml_str = read_scene_file(path)?;
         let scene = kiran::scene::load_scene(&toml_str)?;
-        let spawned = kiran::scene::spawn_scene(&mut self.world, &scene)?;
-        self.tracked_entities.extend(spawned);
+        check_scene(&scene)?;
+
+        for entity in std::mem::take(&mut self.tracked_entities) {
+            // Entities despawned through `world` directly are already gone.
+            if self.world.is_alive(entity) {
+                self.despawn_entity(entity)?;
+            }
+        }
+        self.state.deselect();
+        self.state.stop();
+        self.world
+            .insert_resource(GameClock::with_timestep(FIXED_TIMESTEP));
+        self.tracked_entities = crate::scene_edit::spawn_scene(&mut self.world, &scene)?;
         self.state.scene_path = Some(path.to_string());
+        self.loaded_from = Some(path.to_string());
         tracing::info!(
             path,
-            entities = self.tracked_entities.len(),
+            entities = self.entity_count(),
             "scene loaded in editor"
         );
+        Ok(())
+    }
+
+    /// Write the scene to a file and make that the scene's path.
+    ///
+    /// A scene without a name is named after the file.
+    ///
+    /// Fails without touching the file if [`load_scene`](Self::load_scene) would
+    /// refuse the result, for example because a position is not finite.
+    pub fn save_scene(&mut self, path: &str) -> anyhow::Result<()> {
+        let name = self
+            .world
+            .get_resource::<crate::scene_edit::SceneInfo>()
+            .map(|info| info.name.clone())
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                let stem = std::path::Path::new(path).file_stem()?;
+                Some(stem.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
+        let scene = crate::scene_edit::extract_scene(&self.world, &self.tracked_entities, &name);
+        check_scene(&scene)?;
+        crate::scene_edit::save_scene(&scene, path)?;
+        self.state.scene_path = Some(path.to_string());
         Ok(())
     }
 
@@ -182,7 +303,7 @@ impl EditorApp {
         if self.state.play_state == PlayState::Paused
             && let Some(clock) = self.world.get_resource_mut::<GameClock>()
         {
-            clock.tick(1.0 / 60.0);
+            clock.tick(FIXED_TIMESTEP);
         }
     }
 
@@ -193,15 +314,33 @@ impl EditorApp {
         self.world.entity_count()
     }
 
-    /// Despawn an entity and remove it from tracking and selection.
+    /// Despawn an entity and its children, and remove them from tracking and selection.
+    ///
+    /// Not recorded in the undo history, see
+    /// [`delete_entities`](crate::scene_edit::delete_entities).
     pub fn despawn_entity(&mut self, entity: kiran::Entity) -> anyhow::Result<()> {
-        self.world.despawn(entity)?;
-        self.tracked_entities.retain(|&e| e != entity);
-        self.state.selected_entities.retain(|&id| id != entity.id());
+        anyhow::ensure!(
+            self.world.is_alive(entity),
+            "entity {entity} does not exist"
+        );
+        let doomed = crate::scene_edit::subtree(&self.world, entity);
+        kiran::scene::remove_parent(&mut self.world, entity);
+        for &e in &doomed {
+            self.world.despawn(e)?;
+        }
+        let world = &self.world;
+        self.tracked_entities.retain(|&e| world.is_alive(e));
+        self.state
+            .selected_entities
+            .retain(|&id| world.is_alive(kiran::Entity::from_id(id)));
         Ok(())
     }
 
-    /// Get the list of tracked entities (alive ones only).
+    /// Get the list of tracked entities.
+    ///
+    /// Holds root entities; children are reachable through kiran's `Children`.
+    /// Entities that were despawned through [`world`](Self::world) directly stay
+    /// listed, so check `world.is_alive` if you do that.
     #[must_use]
     pub fn entities(&self) -> &[kiran::Entity] {
         &self.tracked_entities
